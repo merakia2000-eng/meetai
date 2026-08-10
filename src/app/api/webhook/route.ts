@@ -112,6 +112,30 @@ function serializeError(error: unknown) {
     return error;
 }
 
+// Temporary diagnostic: verifies whether OPENAI_API_KEY can create a Realtime
+// session. Remove once the code 42 issue is resolved.
+async function diagnoseOpenAiRealtime() {
+    try {
+        const response = await fetch("https://api.openai.com/v1/realtime/sessions", {
+            method: "POST",
+            headers: {
+                Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ model: realtimeModel }),
+        });
+        const text = await response.text();
+        console.log("[diagnostic] OpenAI realtime session", {
+            status: response.status,
+            body: text.slice(0, 500),
+        });
+    } catch (error) {
+        console.error("[diagnostic] OpenAI realtime session request failed", {
+            error: serializeError(error),
+        });
+    }
+}
+
 // Bypasses streamVideo.video.connectOpenAi(): that helper generates the call
 // token internally with iat backdated only 1 second, which can fail with a JWT
 // clock-skew rejection on Vercel (wrapped by Stream as code 42). Replicate its
@@ -223,6 +247,7 @@ async function joinRealtimeAgent(
             agentUserId: agentId,
             error: serializeError(error),
         });
+        void diagnoseOpenAiRealtime();
     }
 }
 
@@ -234,7 +259,7 @@ async function startCallRecording(meetingId: string) {
 
     try {
         const call = streamVideo.video.call("default", meetingId);
-        await call.startRecording({ recording_type: "default" });
+        await call.startRecording({ recording_type: "composite" });
         console.log("[webhook] recording started", { meetingId });
     } catch (error) {
         recordingStartedForMeeting.delete(meetingId);
