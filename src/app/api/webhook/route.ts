@@ -12,7 +12,9 @@ import { inngest } from "@/inngest/client";
 import { generateAvatarUri } from "@/lib/avatar";
 import { streamChat } from "@/lib/stream-chat";
 
-const openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
+// trim() 防止 .env / Vercel 环境变量里的尾部换行符(\r\n)导致 key 无效
+const openaiApiKey = (process.env.OPENAI_API_KEY ?? "").trim();
+const openaiClient = new OpenAI({ apiKey: openaiApiKey });
 
 // OpenAI retired the realtime preview models; "gpt-realtime" is the current
 // GA model. Override via OPENAI_REALTIME_MODEL if your account differs.
@@ -117,13 +119,13 @@ function serializeError(error: unknown) {
 async function diagnoseOpenAiRealtime() {
     try {
         console.log("[diagnostic] openai key fingerprint:",
-            process.env.OPENAI_API_KEY
-                ? process.env.OPENAI_API_KEY.substring(0, 3) + "..." + process.env.OPENAI_API_KEY.slice(-4)
+            openaiApiKey
+                ? openaiApiKey.substring(0, 3) + "..." + openaiApiKey.slice(-4) + " length:" + openaiApiKey.length
                 : "undefined");
         const response = await fetch("https://api.openai.com/v1/realtime/sessions", {
             method: "POST",
             headers: {
-                Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+                Authorization: `Bearer ${openaiApiKey}`,
                 "Content-Type": "application/json",
                 "OpenAI-Beta": "realtime=v1",
             },
@@ -190,7 +192,7 @@ async function joinRealtimeAgent(
             call: { type: call.type, id: call.id },
             streamApiKey: process.env.NEXT_PUBLIC_STREAM_VIDEO_API_KEY!,
             streamUserToken: agentToken,
-            openAiApiKey: process.env.OPENAI_API_KEY!,
+            openAiApiKey: openaiApiKey,
             model: realtimeModel,
         });
         await realtimeClient.connect();
