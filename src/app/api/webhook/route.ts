@@ -122,14 +122,18 @@ async function diagnoseOpenAiRealtime() {
             openaiApiKey
                 ? openaiApiKey.substring(0, 3) + "..." + openaiApiKey.slice(-4) + " length:" + openaiApiKey.length
                 : "undefined");
-        const response = await fetch("https://api.openai.com/v1/realtime/sessions", {
+        const response = await fetch("https://api.openai.com/v1/realtime/client_secrets", {
             method: "POST",
             headers: {
                 Authorization: `Bearer ${openaiApiKey}`,
                 "Content-Type": "application/json",
-                "OpenAI-Beta": "realtime=v1",
             },
-            body: JSON.stringify({ model: realtimeModel }),
+            body: JSON.stringify({
+                session: {
+                    type: "realtime",
+                    model: realtimeModel,
+                },
+            }),
         });
         const text = await response.text();
         console.log("[diagnostic] OpenAI realtime session", {
