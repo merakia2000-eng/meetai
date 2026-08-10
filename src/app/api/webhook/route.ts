@@ -14,26 +14,37 @@ import { streamChat } from "@/lib/stream-chat";
 
 const openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
 
-const AI_CONNECTION_TRIGGER_EVENTS = new Set([
-    "call.session_started",
-    "call.session_participant_joined",
-    "call.recording_started",
-    "call.transcription_started",
-]);
+// OpenAI retired the realtime preview models; "gpt-realtime" is the current
+// GA model. Override via OPENAI_REALTIME_MODEL if your account differs.
+const realtimeModel = process.env.OPENAI_REALTIME_MODEL ?? "gpt-realtime";
+const STREAM_VIDEO_BASE_URL = "https://video.stream-io-api.com";
 
-const connectedAiMeetings = new Set<string>();
+// Stream retries webhooks that answer too slowly. A second agent join for the
+// same user makes Stream boot the first connection, so guard per meeting.
+const activeAgentConnections = new Set<string>();
+const recordingStartedForMeeting = new Set<string>();
 
 type StreamWebhookPayload = Record<string, unknown> & {
     type?: string;
+    created_at?: string;
     call?: {
+        id?: string;
         custom?: {
             meetingId?: string;
+            meeting_id?: string;
         };
     };
     call_cid?: string;
+    custom?: {
+        meetingId?: string;
+        meeting_id?: string;
+    };
     channel_id?: string;
     user?: {
         id?: string;
+    };
+    participant?: {
+        role?: string;
     };
     message?: {
         text?: string;
@@ -60,7 +71,25 @@ function fingerprint(value?: string): string {
 }
 
 function getMeetingId(payload: StreamWebhookPayload): string | undefined {
-    return payload.call?.custom?.meetingId ?? payload.call_cid?.split(":")[1];
+    return (
+        payload.call?.custom?.meetingId ??
+        payload.call?.custom?.meeting_id ??
+        payload.custom?.meetingId ??
+        payload.custom?.meeting_id ??
+        payload.call?.id ??
+        payload.call_cid?.split(":")[1]
+    );
+}
+
+function getEventTimestamp(payload: StreamWebhookPayload): Date {
+    const createdAt = payload.created_at;
+    if (typeof createdAt === "string") {
+        const parsed = new Date(createdAt);
+        if (!Number.isNaN(parsed.getTime())) {
+            return parsed;
+        }
+    }
+    return new Date();
 }
 
 function decodeWebhookBody(rawBody: Buffer, contentEncoding?: string | null) {
@@ -83,101 +112,191 @@ function serializeError(error: unknown) {
     return error;
 }
 
-async function connectAiToMeeting(meetingId: string, eventType: string) {
-    if (connectedAiMeetings.has(meetingId)) {
-        console.log("[webhook] AI connection already attempted", {
-            eventType,
+// Bypasses streamVideo.video.connectOpenAi(): that helper generates the call
+// token internally with iat backdated only 1 second, which can fail with a JWT
+// clock-skew rejection on Vercel (wrapped by Stream as code 42). Replicate its
+// steps with a token backdated 60 seconds instead.
+async function joinRealtimeAgent(
+    meetingId: string,
+    agentId: string,
+    agentInstructions: string,
+) {
+    if (activeAgentConnections.has(meetingId)) {
+        console.log("[realtime agent] join skipped: already connecting/connected", {
             meetingId,
         });
         return;
     }
+    activeAgentConnections.add(meetingId);
 
-    const [existingMeeting] = await db
-        .select()
-        .from(meetings)
-        .where(
-            and(
-                eq(meetings.id, meetingId),
-                not(eq(meetings.status, "completed")),
-                not(eq(meetings.status, "cancelled")),
-                not(eq(meetings.status, "processing")),
-            ),
-        );
+    try {
+        const call = streamVideo.video.call("default", meetingId);
 
-    if (!existingMeeting) {
-        console.error("[webhook] meeting not available for AI connection", {
-            eventType,
-            meetingId,
+        let createRealtimeClient: typeof import("@stream-io/openai-realtime-api").createRealtimeClient;
+        try {
+            ({ createRealtimeClient } = await import("@stream-io/openai-realtime-api"));
+        } catch {
+            throw new Error(
+                "Cannot create Realtime API client. Is @stream-io/openai-realtime-api installed?",
+            );
+        }
+
+        const nowInSeconds = Math.floor(Date.now() / 1000);
+        const agentToken = streamVideo.generateCallToken({
+            user_id: agentId,
+            call_cids: [call.cid],
+            iat: nowInSeconds - 60,
+            exp: nowInSeconds + 3600,
         });
-        return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
-    }
 
-    if (existingMeeting.status !== "active") {
+        const realtimeClient = createRealtimeClient({
+            baseUrl: STREAM_VIDEO_BASE_URL,
+            call: { type: call.type, id: call.id },
+            streamApiKey: process.env.NEXT_PUBLIC_STREAM_VIDEO_API_KEY!,
+            streamUserToken: agentToken,
+            openAiApiKey: process.env.OPENAI_API_KEY!,
+            model: realtimeModel,
+        });
+        await realtimeClient.connect();
+
+        realtimeClient.updateSession({
+            instructions: agentInstructions,
+            // The wrapper's default session disables turn detection, so the
+            // agent would never notice the user speaking.
+            turn_detection: { type: "server_vad" },
+        });
+
+        const rt = realtimeClient as unknown as {
+            on: (event: string, cb: (e: unknown) => void) => void;
+            createResponse: () => void;
+            realtime?: { on: (event: string, cb: (e: unknown) => void) => void };
+        };
+        rt.on("error", (e) => {
+            console.error("[realtime agent] error", { meetingId, error: e });
+        });
+        rt.on("realtime.event", (e: unknown) => {
+            const { source, event } = e as {
+                source: string;
+                event: {
+                    type: string;
+                    response?: { status?: string; status_details?: unknown };
+                };
+            };
+            if (source !== "server") return;
+            if (event.type === "error") {
+                console.error("[realtime agent] server error", { meetingId, event });
+            } else if (event.type === "input_audio_buffer.speech_started") {
+                console.log("[realtime agent] user speech detected", { meetingId });
+            } else if (event.type === "response.created") {
+                console.log("[realtime agent] response started", { meetingId });
+            } else if (event.type === "response.done") {
+                console.log("[realtime agent] response done", {
+                    meetingId,
+                    status: event.response?.status,
+                    statusDetails: event.response?.status_details,
+                });
+            }
+        });
+        rt.realtime?.on("close", () => {
+            console.log("[realtime agent] connection closed", { meetingId });
+            activeAgentConnections.delete(meetingId);
+        });
+
+        // Greet so the audio path is exercised immediately instead of waiting
+        // silently for the user to speak.
+        setTimeout(() => {
+            try {
+                rt.createResponse();
+            } catch (error) {
+                console.error("[realtime agent] greeting failed", {
+                    meetingId,
+                    error: serializeError(error),
+                });
+            }
+        }, 1500);
+
+        console.log("[realtime agent] connected", { meetingId, agentUserId: agentId });
+    } catch (error) {
+        activeAgentConnections.delete(meetingId);
+        console.error("[realtime agent] failed to connect", {
+            meetingId,
+            agentUserId: agentId,
+            error: serializeError(error),
+        });
+    }
+}
+
+async function startCallRecording(meetingId: string) {
+    if (recordingStartedForMeeting.has(meetingId)) {
+        return;
+    }
+    recordingStartedForMeeting.add(meetingId);
+
+    try {
+        const call = streamVideo.video.call("default", meetingId);
+        await call.startRecording({ recording_type: "default" });
+        console.log("[webhook] recording started", { meetingId });
+    } catch (error) {
+        recordingStartedForMeeting.delete(meetingId);
+        console.error("[webhook] failed to start recording", {
+            meetingId,
+            error: serializeError(error),
+        });
+    }
+}
+
+async function activateMeetingAgent(meetingId: string, eventTimestamp: Date) {
+    try {
+        const [existingMeeting] = await db
+            .select()
+            .from(meetings)
+            .where(
+                and(
+                    eq(meetings.id, meetingId),
+                    not(eq(meetings.status, "completed")),
+                    not(eq(meetings.status, "active")),
+                    not(eq(meetings.status, "cancelled")),
+                ),
+            );
+
+        if (!existingMeeting) {
+            console.log("[webhook] meeting not available for agent activation", {
+                meetingId,
+            });
+            return;
+        }
+
         await db
             .update(meetings)
             .set({
                 status: "active",
-                startedAt: existingMeeting.startedAt ?? new Date(),
+                startedAt: existingMeeting.startedAt ?? eventTimestamp,
+                endedAt: null,
             })
             .where(eq(meetings.id, existingMeeting.id));
-    }
 
-    const [existingAgent] = await db
-        .select()
-        .from(agents)
-        .where(eq(agents.id, existingMeeting.agentId));
+        const [existingAgent] = await db
+            .select()
+            .from(agents)
+            .where(eq(agents.id, existingMeeting.agentId));
 
-    if (!existingAgent) {
-        console.error("[webhook] agent not found for AI connection", {
-            eventType,
-            meetingId,
-            agentId: existingMeeting.agentId,
-        });
-        return NextResponse.json({ error: "Agent not found" }, { status: 404 });
-    }
+        if (!existingAgent) {
+            console.error("[webhook] agent not found for activation", {
+                meetingId,
+                agentId: existingMeeting.agentId,
+            });
+            return;
+        }
 
-    const call = streamVideo.video.call("default", meetingId);
-
-    try {
-        console.log("[webhook] connecting AI", {
-            eventType,
-            meetingId,
-            agentUserId: existingAgent.id,
-        });
-
-        connectedAiMeetings.add(meetingId);
-
-        const realtimeClient = await streamVideo.video.connectOpenAi({
-            call,
-            openAiApiKey: process.env.OPENAI_API_KEY!,
-            agentUserId: existingAgent.id,
-            // model: "gpt-4o-realtime-preview",
-            model: "gpt-realtime-mini",
-        });
-
-        realtimeClient.updateSession({
-            instructions: existingAgent.instructions,
-        });
-
-        console.log("[webhook] AI connected", {
-            eventType,
-            meetingId,
-            agentUserId: existingAgent.id,
-        });
+        await Promise.all([
+            startCallRecording(meetingId),
+            joinRealtimeAgent(meetingId, existingAgent.id, existingAgent.instructions),
+        ]);
     } catch (error) {
-        connectedAiMeetings.delete(meetingId);
-
-        console.error("[webhook] connectOpenAi failed", {
-            eventType,
+        console.error("[webhook] failed to activate meeting agent", {
             meetingId,
-            agentUserId: existingAgent.id,
             error: serializeError(error),
         });
-
-        return NextResponse.json(
-            { error: "Failed to connect AI" },
-            { status: 500 },
-        );
     }
 }
 
@@ -266,48 +385,39 @@ export async function POST(req: NextRequest) {
 
     console.log("[webhook] signature verified", { eventType });
 
-    if (eventType && AI_CONNECTION_TRIGGER_EVENTS.has(eventType)) {
+    if (eventType === "call.session_started" || eventType === "call.live_started") {
         const meetingId = getMeetingId(payload);
-
-        console.log("[webhook] AI trigger event", {
-            eventType,
-            meetingId,
-        });
 
         if (!meetingId) {
             return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
         }
 
-        const response = await connectAiToMeeting(meetingId, eventType);
-        if (response) return response;
+        // ACK Stream immediately; the DB lookups and realtime handshake can
+        // take longer than Stream waits. A slow ACK triggers retries that
+        // duplicate the agent join and kick the first connection.
+        void activateMeetingAgent(meetingId, getEventTimestamp(payload));
+
+        return NextResponse.json({ status: "ok" });
     } else if (eventType === "call.session_participant_left") {
         const meetingId = getMeetingId(payload);
-        const userId = payload.user?.id;
 
         if (!meetingId) {
             return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
         }
 
-        const [existingMeeting] = await db
-            .select()
-            .from(meetings)
-            .where(eq(meetings.id, meetingId));
-
-        if (
-            userId &&
-            (userId === existingMeeting?.agentId ||
-                userId.startsWith("recording-egress-"))
-        ) {
-            console.log("[webhook] ignoring non-host participant left", {
-                eventType,
-                meetingId,
-                userId,
+        // End the call only when the host (admin) leaves. A failed agent join
+        // also fires participant_left and must not kill the whole call.
+        if (payload.participant?.role === "admin") {
+            const call = streamVideo.video.call("default", meetingId);
+            await call.end().catch((error) => {
+                console.error("[webhook] failed to end call after host left", {
+                    meetingId,
+                    error: serializeError(error),
+                });
             });
-            return NextResponse.json({ status: "ok" });
         }
 
-        const call = streamVideo.video.call("default", meetingId);
-        await call.end();
+        return NextResponse.json({ status: "ok" });
     } else if (eventType === "call.session_ended") {
         const meetingId = getMeetingId(payload);
 
