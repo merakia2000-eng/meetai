@@ -248,7 +248,7 @@ async function joinRealtimeAgent(
             agentUserId: agentId,
             error: serializeError(error),
         });
-        void diagnoseOpenAiRealtime();
+        await diagnoseOpenAiRealtime();
     }
 }
 
