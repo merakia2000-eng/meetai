@@ -116,12 +116,16 @@ function serializeError(error: unknown) {
 // session. Remove once the code 42 issue is resolved.
 async function diagnoseOpenAiRealtime() {
     try {
+        console.log("[diagnostic] openai key fingerprint:",
+            process.env.OPENAI_API_KEY
+                ? process.env.OPENAI_API_KEY.substring(0, 3) + "..." + process.env.OPENAI_API_KEY.slice(-4)
+                : "undefined");
         const response = await fetch("https://api.openai.com/v1/realtime/sessions", {
             method: "POST",
             headers: {
                 Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
                 "Content-Type": "application/json",
-                "OpenAI-Beta": "assistants=v2",
+                "OpenAI-Beta": "realtime=v1",
             },
             body: JSON.stringify({ model: realtimeModel }),
         });
@@ -156,6 +160,13 @@ async function joinRealtimeAgent(
 
     try {
         const call = streamVideo.video.call("default", meetingId);
+
+        // 确保 agent 用户在 Stream 里存在,否则 connect_agent 会被拒(code 42)
+        await streamVideo.upsertUsers([{
+            id: agentId,
+            name: "AI Agent",
+            role: "user",
+        }]);
 
         let createRealtimeClient: typeof import("@stream-io/openai-realtime-api").createRealtimeClient;
         try {
