@@ -121,6 +121,7 @@ async function diagnoseOpenAiRealtime() {
             headers: {
                 Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
                 "Content-Type": "application/json",
+                "OpenAI-Beta": "assistants=v2",
             },
             body: JSON.stringify({ model: realtimeModel }),
         });
