@@ -143,10 +143,8 @@ async function diagnoseOpenAiRealtime() {
     }
 }
 
-// Bypasses streamVideo.video.connectOpenAi(): that helper generates the call
-// token internally with iat backdated only 1 second, which can fail with a JWT
-// clock-skew rejection on Vercel (wrapped by Stream as code 42). Replicate its
-// steps with a token backdated 60 seconds instead.
+// 用 SDK 0.4.2 官方方法 connectOpenAi,内部应已修复 clock-skew 问题。
+// 之前手动 bypass(createRealtimeClient)可能漏了 SDK 内部必要步骤,导致 code 42。
 async function joinRealtimeAgent(
     meetingId: string,
     agentId: string,
@@ -163,95 +161,23 @@ async function joinRealtimeAgent(
     try {
         const call = streamVideo.video.call("default", meetingId);
 
-        // 确保 agent 用户在 Stream 里存在,否则 connect_agent 会被拒(code 42)
+        // 确保 agent 用户在 Stream 里存在
         await streamVideo.upsertUsers([{
             id: agentId,
             name: "AI Agent",
             role: "user",
         }]);
 
-        let createRealtimeClient: typeof import("@stream-io/openai-realtime-api").createRealtimeClient;
-        try {
-            ({ createRealtimeClient } = await import("@stream-io/openai-realtime-api"));
-        } catch {
-            throw new Error(
-                "Cannot create Realtime API client. Is @stream-io/openai-realtime-api installed?",
-            );
-        }
-
-        const nowInSeconds = Math.floor(Date.now() / 1000);
-        const agentToken = streamVideo.generateCallToken({
-            user_id: agentId,
-            call_cids: [call.cid],
-            iat: nowInSeconds - 60,
-            exp: nowInSeconds + 3600,
-        });
-
-        const realtimeClient = createRealtimeClient({
-            baseUrl: STREAM_VIDEO_BASE_URL,
-            call: { type: call.type, id: call.id },
-            streamApiKey: process.env.NEXT_PUBLIC_STREAM_VIDEO_API_KEY!,
-            streamUserToken: agentToken,
+        // SDK 官方方法:内部处理 token 生成 + WebSocket 连接 + 错误处理
+        const realtimeClient = await streamVideo.video.connectOpenAi({
+            call,
             openAiApiKey: openaiApiKey,
-            model: realtimeModel,
+            agentUserId: agentId,
         });
-        await realtimeClient.connect();
 
         realtimeClient.updateSession({
             instructions: agentInstructions,
-            // The wrapper's default session disables turn detection, so the
-            // agent would never notice the user speaking.
-            turn_detection: { type: "server_vad" },
         });
-
-        const rt = realtimeClient as unknown as {
-            on: (event: string, cb: (e: unknown) => void) => void;
-            createResponse: () => void;
-            realtime?: { on: (event: string, cb: (e: unknown) => void) => void };
-        };
-        rt.on("error", (e) => {
-            console.error("[realtime agent] error", { meetingId, error: e });
-        });
-        rt.on("realtime.event", (e: unknown) => {
-            const { source, event } = e as {
-                source: string;
-                event: {
-                    type: string;
-                    response?: { status?: string; status_details?: unknown };
-                };
-            };
-            if (source !== "server") return;
-            if (event.type === "error") {
-                console.error("[realtime agent] server error", { meetingId, event });
-            } else if (event.type === "input_audio_buffer.speech_started") {
-                console.log("[realtime agent] user speech detected", { meetingId });
-            } else if (event.type === "response.created") {
-                console.log("[realtime agent] response started", { meetingId });
-            } else if (event.type === "response.done") {
-                console.log("[realtime agent] response done", {
-                    meetingId,
-                    status: event.response?.status,
-                    statusDetails: event.response?.status_details,
-                });
-            }
-        });
-        rt.realtime?.on("close", () => {
-            console.log("[realtime agent] connection closed", { meetingId });
-            activeAgentConnections.delete(meetingId);
-        });
-
-        // Greet so the audio path is exercised immediately instead of waiting
-        // silently for the user to speak.
-        setTimeout(() => {
-            try {
-                rt.createResponse();
-            } catch (error) {
-                console.error("[realtime agent] greeting failed", {
-                    meetingId,
-                    error: serializeError(error),
-                });
-            }
-        }, 1500);
 
         console.log("[realtime agent] connected", { meetingId, agentUserId: agentId });
     } catch (error) {
