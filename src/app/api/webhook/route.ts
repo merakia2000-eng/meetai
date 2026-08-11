@@ -365,7 +365,8 @@ export async function POST(req: NextRequest) {
         // take longer than Stream waits. A slow ACK triggers retries that
         // duplicate the agent join and kick the first connection.
         void activateMeetingAgent(meetingId, getEventTimestamp(payload));
-
+        console.log("⏳ 正在为函数续命 20 秒，观察 AI 表现...");
+        await new Promise((resolve) => setTimeout(resolve, 20000));
         return NextResponse.json({ status: "ok" });
     } else if (eventType === "call.session_participant_left") {
         const meetingId = getMeetingId(payload);
@@ -385,7 +386,8 @@ export async function POST(req: NextRequest) {
                 });
             });
         }
-
+        console.log("⏳ 正在为函数续命 20 秒，观察 AI 表现...");
+        await new Promise((resolve) => setTimeout(resolve, 20000));
         return NextResponse.json({ status: "ok" });
     } else if (eventType === "call.session_ended") {
         const meetingId = getMeetingId(payload);
@@ -541,7 +543,8 @@ export async function POST(req: NextRequest) {
             });
         }
     }
-
+    console.log("⏳ 正在为函数续命 20 秒，观察 AI 表现...");
+    await new Promise((resolve) => setTimeout(resolve, 20000));
     return NextResponse.json({ status: "ok" });
 }
 
