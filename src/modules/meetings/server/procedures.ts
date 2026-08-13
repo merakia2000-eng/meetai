@@ -115,7 +115,7 @@ export const meetingsRouter = createTRPCRouter({
             return transcriptWithSpeakers;
         }),
     generateToken: protectedProcedure.mutation(async ({ ctx }) => {
-        await streamVideo.upsertUsers([
+        const upsertResult = await streamVideo.upsertUsers([
             {
                 id: ctx.auth.user.id,
                 name: ctx.auth.user.name,
@@ -126,13 +126,17 @@ export const meetingsRouter = createTRPCRouter({
             },
         ]);
 
-        const expirationTime = Math.floor(Date.now() / 1000) + 3600; // 1 hour
-        const issuedAt = Math.floor(Date.now() / 1000) - 60;
+        const dateHeader = upsertResult.metadata.responseHeaders.get("date");
+        const serverNow = dateHeader
+            ? Math.floor(new Date(dateHeader).getTime() / 1000)
+            : Math.floor(Date.now() / 1000);
+        const expirationTime = serverNow + 3600; // 1 hour
+        const issuedAt = serverNow - 60;
 
         const token = streamVideo.generateUserToken({
             user_id: ctx.auth.user.id,
+            iat: issuedAt,
             exp: expirationTime,
-            // validity_in_seconds: issuedAt,
         });
 
         return token;
