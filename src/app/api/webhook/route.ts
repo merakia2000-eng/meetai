@@ -1,30 +1,49 @@
 import OpenAI from "openai";
 import { createHash } from "node:crypto";
+import { request as httpsRequest } from "node:https";
+import type { LookupFunction } from "node:net";
 import { gunzipSync } from "node:zlib";
 import { and, eq, not } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { ChatCompletionMessageParam } from "openai/resources/index.mjs";
+import type { RealtimeEventEnvelope, SessionConfig } from "@stream-io/openai-realtime-api";
 
 import { db } from "@/db";
 import { agents, meetings } from "@/db/schema";
-import { streamVideo } from "@/lib/stream-video";
+import {
+  connectOpenAiAgent,
+  probeConnectAgent,
+  streamVideo,
+} from "@/lib/stream-video";
 import { inngest } from "@/inngest/client";
 import { generateAvatarUri } from "@/lib/avatar";
 import { streamChat } from "@/lib/stream-chat";
+import { realtimeDebug } from "@/lib/realtime-debug-log";
 
 // trim() 防止 .env / Vercel 环境变量里的尾部换行符(\r\n)导致 key 无效
 const openaiApiKey = (process.env.OPENAI_API_KEY ?? "").trim();
 const openaiClient = new OpenAI({ apiKey: openaiApiKey });
 
-// OpenAI retired the realtime preview models; "gpt-realtime" is the current
-// GA model. Override via OPENAI_REALTIME_MODEL if your account differs.
-const realtimeModel = process.env.OPENAI_REALTIME_MODEL ?? "gpt-realtime";
+// "gpt-realtime" is deprecated; "gpt-realtime-2.1" is the current GA model.
+// Override via OPENAI_REALTIME_MODEL if your account differs.
+const realtimeModel = process.env.OPENAI_REALTIME_MODEL ?? "gpt-realtime-2.1";
 const STREAM_VIDEO_BASE_URL = "https://video.stream-io-api.com";
+
+// api.openai.com currently resolves through Cloudflare. Hardcoding the
+// anycast IPs lets the diagnostic bypass polluted local DNS.
+const OPENAI_API_IPS = ["162.159.140.245", "172.66.0.243"];
+
+realtimeDebug("info", "diagnostics-version", {
+    iatMode: "serverNow - 1",
+    invalidKeyProbe: true,
+    ipProbe: true,
+});
 
 // Stream retries webhooks that answer too slowly. A second agent join for the
 // same user makes Stream boot the first connection, so guard per meeting.
 const activeAgentConnections = new Set<string>();
 const recordingStartedForMeeting = new Set<string>();
+let invalidKeyProbeInFlight = false;
 
 type StreamWebhookPayload = Record<string, unknown> & {
     type?: string;
@@ -102,48 +121,294 @@ function decodeWebhookBody(rawBody: Buffer, contentEncoding?: string | null) {
     return isGzip ? gunzipSync(rawBody).toString("utf8") : rawBody.toString("utf8");
 }
 
-function serializeError(error: unknown) {
+function serializeError(error: unknown): unknown {
     if (error instanceof Error) {
+        const errorWithExtras = error as Error & {
+            type?: unknown;
+            error?: unknown;
+        };
+
         return {
             name: error.name,
             message: error.message,
             stack: error.stack,
+            ...errorWithExtras.type !== undefined
+                ? { type: errorWithExtras.type }
+                : {},
+            ...errorWithExtras.error !== undefined
+                ? { rawError: serializeError(errorWithExtras.error) }
+                : {},
         };
     }
 
     return error;
 }
 
+function truncateText(value: unknown, max = 200): string {
+    if (typeof value !== "string") return "";
+    return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function summarizeRealtimeEvent(event: { type?: string; [key: string]: unknown }) {
+    const type = event.type ?? "unknown";
+    const summary: Record<string, unknown> = { type };
+
+    switch (type) {
+        case "error": {
+            summary.error = event.error ?? event;
+            break;
+        }
+        case "session.created":
+        case "session.updated": {
+            const session = event.session as Record<string, unknown> | undefined;
+            const audio = session?.audio as Record<string, unknown> | undefined;
+            const input = audio?.input as Record<string, unknown> | undefined;
+            const output = audio?.output as Record<string, unknown> | undefined;
+            summary.instructionsLength =
+                typeof session?.instructions === "string"
+                    ? session.instructions.length
+                    : undefined;
+            summary.turnDetection = input?.turn_detection ?? null;
+            summary.inputTranscription = input?.transcription ?? null;
+            summary.outputVoice = output?.voice ?? null;
+            summary.outputModalities = session?.output_modalities ?? undefined;
+            break;
+        }
+        case "input_audio_buffer.speech_started":
+        case "input_audio_buffer.speech_stopped": {
+            summary.audioStartMs = event.audio_start_ms;
+            summary.audioEndMs = event.audio_end_ms;
+            break;
+        }
+        case "conversation.item.created":
+        case "conversation.item.completed": {
+            const item = event.item as Record<string, unknown> | undefined;
+            summary.itemId = item?.id ?? undefined;
+            summary.itemType = item?.type ?? undefined;
+            summary.role = item?.role ?? undefined;
+            const content = item?.content;
+            if (Array.isArray(content)) {
+                const textParts = content
+                    .map((part) => {
+                        const p = part as Record<string, unknown>;
+                        return typeof p.text === "string" ? p.text : "";
+                    })
+                    .filter(Boolean);
+                summary.textPreview = truncateText(textParts.join(" "));
+            }
+            break;
+        }
+        case "conversation.item.input_audio_transcription.completed": {
+            summary.transcript = truncateText(event.transcript);
+            summary.itemId = event.item_id;
+            break;
+        }
+        case "response.created":
+        case "response.done":
+        case "response.completed": {
+            const response = event.response as Record<string, unknown> | undefined;
+            summary.responseId = response?.id ?? event.response_id ?? undefined;
+            summary.status = response?.status ?? undefined;
+            if (Array.isArray(response?.output)) {
+                summary.outputCount = response.output.length;
+            }
+            break;
+        }
+        case "output_audio_buffer.started":
+        case "output_audio_buffer.stopped": {
+            summary.responseId = event.response_id ?? undefined;
+            summary.itemId = event.item_id ?? undefined;
+            break;
+        }
+        default:
+            break;
+    }
+
+    return summary;
+}
+
+function logRealtimeEvent(
+    meetingId: string,
+    agentUserId: string,
+    envelope: RealtimeEventEnvelope,
+) {
+    const event = envelope.event ?? {};
+    const type = event.type ?? "unknown";
+
+    // 音频增量事件带 base64 数据，只记录类型和长度，避免日志爆炸
+    if (
+        type === "response.audio.delta" ||
+        type === "input_audio_buffer.audio_transcription.delta"
+    ) {
+        realtimeDebug("info", "realtime-audio-delta", {
+            meetingId,
+            agentUserId,
+            type,
+            bytes: typeof event.delta === "string" ? event.delta.length : undefined,
+            responseId: event.response_id ?? undefined,
+        });
+        return;
+    }
+
+    if (type === "response.audio_transcript.delta") {
+        realtimeDebug("info", "realtime-transcript-delta", {
+            meetingId,
+            agentUserId,
+            delta: truncateText(event.delta, 120),
+            responseId: event.response_id ?? undefined,
+        });
+        return;
+    }
+
+    const summary = summarizeRealtimeEvent(event);
+    const level = type === "error" ? "error" : "info";
+    realtimeDebug(level, type === "error" ? "server-error-event" : "realtime-event", {
+        meetingId,
+        agentUserId,
+        ...summary,
+    });
+}
+
 // Temporary diagnostic: verifies whether OPENAI_API_KEY can create a Realtime
 // session. Remove once the code 42 issue is resolved.
 async function diagnoseOpenAiRealtime() {
+    const requestBody = JSON.stringify({
+        session: {
+            type: "realtime",
+            model: realtimeModel,
+        },
+    });
+
     try {
-        console.log("[diagnostic] openai key fingerprint:",
-            openaiApiKey
-                ? openaiApiKey.substring(0, 3) + "..." + openaiApiKey.slice(-4) + " length:" + openaiApiKey.length
-                : "undefined");
+        realtimeDebug("info", "openai-diagnostic", {
+            keyFingerprint: openaiApiKey
+                ? openaiApiKey.substring(0, 3) +
+                  "..." +
+                  openaiApiKey.slice(-4) +
+                  " length:" +
+                  openaiApiKey.length
+                : "undefined",
+        });
         const response = await fetch("https://api.openai.com/v1/realtime/client_secrets", {
             method: "POST",
             headers: {
                 Authorization: `Bearer ${openaiApiKey}`,
                 "Content-Type": "application/json",
             },
-            body: JSON.stringify({
-                session: {
-                    type: "realtime",
-                    model: realtimeModel,
-                },
-            }),
+            body: requestBody,
         });
         const text = await response.text();
-        console.log("[diagnostic] OpenAI realtime session", {
+        realtimeDebug("info", "openai-diagnostic", {
             status: response.status,
             body: text.slice(0, 500),
         });
     } catch (error) {
-        console.error("[diagnostic] OpenAI realtime session request failed", {
+        realtimeDebug("error", "openai-diagnostic", {
             error: serializeError(error),
         });
+    }
+
+    for (const ip of OPENAI_API_IPS) {
+        try {
+            const result = await postRealtimeClientSecrets(ip, requestBody);
+            realtimeDebug("info", "openai-diagnostic-ip", {
+                ip,
+                status: result.status,
+                body: result.body.slice(0, 500),
+            });
+            return;
+        } catch (error) {
+            realtimeDebug("error", "openai-diagnostic-ip", {
+                ip,
+                error: serializeError(error),
+            });
+        }
+    }
+}
+
+function postRealtimeClientSecrets(
+    ip: string,
+    requestBody: string,
+): Promise<{ status?: number; body: string }> {
+    const lookup: LookupFunction = (_hostname, _options, callback) => {
+        callback(null, ip, 4);
+    };
+
+    return new Promise((resolve, reject) => {
+        const req = httpsRequest(
+            {
+                hostname: ip,
+                servername: "api.openai.com",
+                path: "/v1/realtime/client_secrets",
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${openaiApiKey}`,
+                    "Content-Type": "application/json",
+                    "Content-Length": Buffer.byteLength(requestBody),
+                },
+                lookup,
+            },
+            (res) => {
+                let text = "";
+                res.setEncoding("utf8");
+                res.on("data", (chunk) => {
+                    text += chunk;
+                });
+                res.on("end", () => {
+                    resolve({ status: res.statusCode, body: text });
+                });
+            },
+        );
+
+        req.setTimeout(15000, () => {
+            req.destroy(new Error("OpenAI diagnostic timeout"));
+        });
+        req.on("error", reject);
+        req.write(requestBody);
+        req.end();
+    });
+}
+
+async function probeInvalidOpenAiKey(meetingId: string) {
+    if (invalidKeyProbeInFlight) {
+        return;
+    }
+    invalidKeyProbeInFlight = true;
+
+    try {
+        const probeUserId = "azlrdl_probe_invalid_key";
+        const upsertResult = await streamVideo.upsertUsers([
+            {
+                id: probeUserId,
+                name: "AI Probe",
+                role: "user",
+            },
+        ]);
+        const dateHeader = upsertResult.metadata.responseHeaders.get("date");
+        const serverNow = dateHeader
+            ? Math.floor(new Date(dateHeader).getTime() / 1000)
+            : Math.floor(Date.now() / 1000);
+        const call = streamVideo.video.call("default", meetingId);
+        const result = await probeConnectAgent({
+            call,
+            agentUserId: probeUserId,
+            openAiApiKey: "sk-invalid-differential-probe",
+            model: realtimeModel,
+            serverNow,
+        });
+
+        realtimeDebug("info", "openai-key-differential", {
+            meetingId,
+            invalidKey: "sk-invalid-differential-probe",
+            ...result,
+        });
+    } catch (error) {
+        realtimeDebug("error", "openai-key-differential", {
+            meetingId,
+            error: serializeError(error),
+        });
+    } finally {
+        invalidKeyProbeInFlight = false;
     }
 }
 
@@ -155,7 +420,7 @@ async function joinRealtimeAgent(
     agentInstructions: string,
 ) {
     if (activeAgentConnections.has(meetingId)) {
-        console.log("[realtime agent] join skipped: already connecting/connected", {
+        realtimeDebug("info", "join-skipped", {
             meetingId,
         });
         return;
@@ -166,32 +431,80 @@ async function joinRealtimeAgent(
         const call = streamVideo.video.call("default", meetingId);
 
         // 确保 agent 用户在 Stream 里存在
-        await streamVideo.upsertUsers([{
+        const upsertResult = await streamVideo.upsertUsers([{
             id: agentId,
             name: "AI Agent",
             role: "user",
         }]);
 
-        // SDK 官方方法:内部处理 token 生成 + WebSocket 连接 + 错误处理
-        const realtimeClient = await streamVideo.video.connectOpenAi({
-            call,
-            openAiApiKey: openaiApiKey,
-            agentUserId: agentId,
-        });
+        // Use Stream's response Date header as the authoritative clock, then
+        // backdate iat so a fast machine clock cannot trigger code 42.
+        const dateHeader = upsertResult.metadata.responseHeaders.get("date");
+        const streamServerNow = dateHeader
+            ? Math.floor(new Date(dateHeader).getTime() / 1000)
+            : Math.floor(Date.now() / 1000);
 
-        realtimeClient.updateSession({
+        // 会话配置在 connect() 之前合并，第一次 session.update 就会带上
+        // server_vad 轮转检测和输入转录，用来确认模型是否听到用户声音。
+        const sessionConfig: SessionConfig = {
             instructions: agentInstructions,
+            turn_detection: { type: "server_vad" },
+            input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
+        };
+
+        realtimeDebug("info", "session-config-intent", {
+            meetingId,
+            agentUserId: agentId,
+            model: realtimeModel,
+            turnDetection: sessionConfig.turn_detection?.type ?? null,
+            inputTranscription: sessionConfig.input_audio_transcription?.model ?? null,
+            instructionsLength: agentInstructions.length,
         });
 
-        console.log("[realtime agent] connected", { meetingId, agentUserId: agentId });
+        const connectedAt = Date.now();
+
+        const realtimeClient = await connectOpenAiAgent({
+            call,
+            agentUserId: agentId,
+            openAiApiKey: openaiApiKey,
+            model: realtimeModel,
+            serverNow: streamServerNow,
+            sessionConfig,
+            onEvent: (envelope) => logRealtimeEvent(meetingId, agentId, envelope),
+        });
+
+        realtimeDebug("info", "session-configured", {
+            meetingId,
+            agentUserId: agentId,
+            turnDetection: realtimeClient.getTurnDetectionType(),
+            inputTranscription: sessionConfig.input_audio_transcription?.model ?? null,
+            instructionsLength: agentInstructions.length,
+        });
+
+        realtimeClient.on("close", (info) => {
+            realtimeDebug("warn", "closed", {
+                meetingId,
+                agentUserId: agentId,
+                uptimeSeconds: Math.round((Date.now() - connectedAt) / 1000),
+                info,
+            });
+            activeAgentConnections.delete(meetingId);
+        });
+
+        realtimeDebug("info", "connected", {
+            meetingId,
+            agentUserId: agentId,
+            turnDetection: realtimeClient.getTurnDetectionType(),
+        });
     } catch (error) {
         activeAgentConnections.delete(meetingId);
-        console.error("[realtime agent] failed to connect", {
+        realtimeDebug("error", "failed-to-connect", {
             meetingId,
             agentUserId: agentId,
             error: serializeError(error),
         });
         await diagnoseOpenAiRealtime();
+        await probeInvalidOpenAiKey(meetingId);
     }
 }
 
@@ -234,6 +547,8 @@ async function activateMeetingAgent(meetingId: string, eventTimestamp: Date) {
             });
             return;
         }
+
+        realtimeDebug("info", "activating-agent", { meetingId });
 
         await db
             .update(meetings)
@@ -310,6 +625,11 @@ export async function POST(req: NextRequest) {
     }
 
     const eventType = payload.type;
+
+    realtimeDebug("info", "webhook", {
+        eventType,
+        meetingId: getMeetingId(payload),
+    });
 
     console.log("[webhook] received", {
         eventType,
