@@ -4,6 +4,8 @@ import { StreamClient } from "@stream-io/node-sdk";
 import {
   createRealtimeClient,
   type RealtimeAPIModel,
+  type RealtimeEventEnvelope,
+  type SessionConfig,
 } from "@stream-io/openai-realtime-api";
 import WebSocket from "ws";
 import { realtimeDebug } from "@/lib/realtime-debug-log";
@@ -27,6 +29,8 @@ export async function connectOpenAiAgent(options: {
     openAiApiKey: string;
     model?: RealtimeAPIModel;
     serverNow?: number;
+    sessionConfig?: SessionConfig;
+    onEvent?: (envelope: RealtimeEventEnvelope) => void;
 }) {
     const localNow = Math.floor(Date.now() / 1000);
     const now = options.serverNow ?? localNow;
@@ -67,6 +71,19 @@ export async function connectOpenAiAgent(options: {
         openAiApiKey: options.openAiApiKey,
         model,
     });
+
+    if (options.onEvent) {
+        const onEvent = options.onEvent;
+        realtimeClient.on("realtime.event", (envelope) => {
+            onEvent(envelope as RealtimeEventEnvelope);
+        });
+    }
+
+    if (options.sessionConfig) {
+        // 在 connect() 之前合并配置，connect() 内部的第一次
+        // session.update 就会带上正确的 turn_detection 等设置。
+        realtimeClient.updateSession(options.sessionConfig);
+    }
 
     await realtimeClient.connect();
     return realtimeClient;

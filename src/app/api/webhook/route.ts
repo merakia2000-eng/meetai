@@ -6,6 +6,7 @@ import { gunzipSync } from "node:zlib";
 import { and, eq, not } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { ChatCompletionMessageParam } from "openai/resources/index.mjs";
+import type { RealtimeEventEnvelope, SessionConfig } from "@stream-io/openai-realtime-api";
 
 import { db } from "@/db";
 import { agents, meetings } from "@/db/schema";
@@ -141,6 +142,131 @@ function serializeError(error: unknown): unknown {
     }
 
     return error;
+}
+
+function truncateText(value: unknown, max = 200): string {
+    if (typeof value !== "string") return "";
+    return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function summarizeRealtimeEvent(event: { type?: string; [key: string]: unknown }) {
+    const type = event.type ?? "unknown";
+    const summary: Record<string, unknown> = { type };
+
+    switch (type) {
+        case "error": {
+            summary.error = event.error ?? event;
+            break;
+        }
+        case "session.created":
+        case "session.updated": {
+            const session = event.session as Record<string, unknown> | undefined;
+            const audio = session?.audio as Record<string, unknown> | undefined;
+            const input = audio?.input as Record<string, unknown> | undefined;
+            const output = audio?.output as Record<string, unknown> | undefined;
+            summary.instructionsLength =
+                typeof session?.instructions === "string"
+                    ? session.instructions.length
+                    : undefined;
+            summary.turnDetection = input?.turn_detection ?? null;
+            summary.inputTranscription = input?.transcription ?? null;
+            summary.outputVoice = output?.voice ?? null;
+            summary.outputModalities = session?.output_modalities ?? undefined;
+            break;
+        }
+        case "input_audio_buffer.speech_started":
+        case "input_audio_buffer.speech_stopped": {
+            summary.audioStartMs = event.audio_start_ms;
+            summary.audioEndMs = event.audio_end_ms;
+            break;
+        }
+        case "conversation.item.created":
+        case "conversation.item.completed": {
+            const item = event.item as Record<string, unknown> | undefined;
+            summary.itemId = item?.id ?? undefined;
+            summary.itemType = item?.type ?? undefined;
+            summary.role = item?.role ?? undefined;
+            const content = item?.content;
+            if (Array.isArray(content)) {
+                const textParts = content
+                    .map((part) => {
+                        const p = part as Record<string, unknown>;
+                        return typeof p.text === "string" ? p.text : "";
+                    })
+                    .filter(Boolean);
+                summary.textPreview = truncateText(textParts.join(" "));
+            }
+            break;
+        }
+        case "conversation.item.input_audio_transcription.completed": {
+            summary.transcript = truncateText(event.transcript);
+            summary.itemId = event.item_id;
+            break;
+        }
+        case "response.created":
+        case "response.done":
+        case "response.completed": {
+            const response = event.response as Record<string, unknown> | undefined;
+            summary.responseId = response?.id ?? event.response_id ?? undefined;
+            summary.status = response?.status ?? undefined;
+            if (Array.isArray(response?.output)) {
+                summary.outputCount = response.output.length;
+            }
+            break;
+        }
+        case "output_audio_buffer.started":
+        case "output_audio_buffer.stopped": {
+            summary.responseId = event.response_id ?? undefined;
+            summary.itemId = event.item_id ?? undefined;
+            break;
+        }
+        default:
+            break;
+    }
+
+    return summary;
+}
+
+function logRealtimeEvent(
+    meetingId: string,
+    agentUserId: string,
+    envelope: RealtimeEventEnvelope,
+) {
+    const event = envelope.event ?? {};
+    const type = event.type ?? "unknown";
+
+    // 音频增量事件带 base64 数据，只记录类型和长度，避免日志爆炸
+    if (
+        type === "response.audio.delta" ||
+        type === "input_audio_buffer.audio_transcription.delta"
+    ) {
+        realtimeDebug("info", "realtime-audio-delta", {
+            meetingId,
+            agentUserId,
+            type,
+            bytes: typeof event.delta === "string" ? event.delta.length : undefined,
+            responseId: event.response_id ?? undefined,
+        });
+        return;
+    }
+
+    if (type === "response.audio_transcript.delta") {
+        realtimeDebug("info", "realtime-transcript-delta", {
+            meetingId,
+            agentUserId,
+            delta: truncateText(event.delta, 120),
+            responseId: event.response_id ?? undefined,
+        });
+        return;
+    }
+
+    const summary = summarizeRealtimeEvent(event);
+    const level = type === "error" ? "error" : "info";
+    realtimeDebug(level, type === "error" ? "server-error-event" : "realtime-event", {
+        meetingId,
+        agentUserId,
+        ...summary,
+    });
 }
 
 // Temporary diagnostic: verifies whether OPENAI_API_KEY can create a Realtime
@@ -318,44 +444,48 @@ async function joinRealtimeAgent(
             ? Math.floor(new Date(dateHeader).getTime() / 1000)
             : Math.floor(Date.now() / 1000);
 
+        // 会话配置在 connect() 之前合并，第一次 session.update 就会带上
+        // server_vad 轮转检测和输入转录，用来确认模型是否听到用户声音。
+        const sessionConfig: SessionConfig = {
+            instructions: agentInstructions,
+            turn_detection: { type: "server_vad" },
+            input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
+        };
+
+        realtimeDebug("info", "session-config-intent", {
+            meetingId,
+            agentUserId: agentId,
+            model: realtimeModel,
+            turnDetection: sessionConfig.turn_detection?.type ?? null,
+            inputTranscription: sessionConfig.input_audio_transcription?.model ?? null,
+            instructionsLength: agentInstructions.length,
+        });
+
+        const connectedAt = Date.now();
+
         const realtimeClient = await connectOpenAiAgent({
             call,
             agentUserId: agentId,
             openAiApiKey: openaiApiKey,
             model: realtimeModel,
             serverNow: streamServerNow,
+            sessionConfig,
+            onEvent: (envelope) => logRealtimeEvent(meetingId, agentId, envelope),
         });
 
-        realtimeClient.updateSession({
-            instructions: agentInstructions,
-        });
-
-        realtimeClient.on("realtime.event", (envelope) => {
-            const event = (envelope as { event?: { type?: string } }).event;
-            const type = event?.type;
-            if (type === "error") {
-                realtimeDebug("error", "server-error-event", {
-                    meetingId,
-                    event,
-                });
-            } else if (
-                type &&
-                [
-                    "session.created",
-                    "session.updated",
-                    "response.created",
-                    "response.completed",
-                    "conversation.item.completed",
-                ].includes(type)
-            ) {
-                realtimeDebug("info", "realtime-event", { meetingId, type });
-            }
+        realtimeDebug("info", "session-configured", {
+            meetingId,
+            agentUserId: agentId,
+            turnDetection: realtimeClient.getTurnDetectionType(),
+            inputTranscription: sessionConfig.input_audio_transcription?.model ?? null,
+            instructionsLength: agentInstructions.length,
         });
 
         realtimeClient.on("close", (info) => {
             realtimeDebug("warn", "closed", {
                 meetingId,
                 agentUserId: agentId,
+                uptimeSeconds: Math.round((Date.now() - connectedAt) / 1000),
                 info,
             });
             activeAgentConnections.delete(meetingId);
@@ -364,6 +494,7 @@ async function joinRealtimeAgent(
         realtimeDebug("info", "connected", {
             meetingId,
             agentUserId: agentId,
+            turnDetection: realtimeClient.getTurnDetectionType(),
         });
     } catch (error) {
         activeAgentConnections.delete(meetingId);
