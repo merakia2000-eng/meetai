@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { and, count, desc, eq, getTableColumns, ilike } from "drizzle-orm";
+import { and, count, desc, eq, gte, getTableColumns, ilike } from "drizzle-orm";
 
 import { db } from "@/db";
 import { agents, meetings } from "@/db/schema";
@@ -139,4 +139,23 @@ export const agentsRouter = createTRPCRouter({
 
             return createdAgent;
         }),
+    getRecentAgents: protectedProcedure.query(async ({ ctx }) => {
+        // 当前时间往前推 24 小时 = 最近一天的起点
+        const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+        return db
+            .select({
+                ...getTableColumns(agents),
+                meetingCount: db.$count(meetings, eq(agents.id, meetings.agentId)),
+            })
+            .from(agents)
+            .where(
+                and(
+                    eq(agents.userId, ctx.auth.user.id), // 只看自己的
+                    gte(agents.createdAt, cutoff),       // 创建时间 >= 一天前
+                )
+            )
+            .orderBy(desc(agents.createdAt)) // 最新的排前面
+            .limit(10);                       // 最多 10 条
+    }),
 });

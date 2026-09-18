@@ -1,16 +1,18 @@
 import { eq, inArray } from "drizzle-orm";
 import JSONL from "jsonl-parse-stringify";
-import { createAgent, openai, TextMessage } from "@inngest/agent-kit";
+import OpenAI from "openai";
 
 import { db } from "@/db";
 import { agents, meetings, user } from "@/db/schema";
 import { inngest } from "@/inngest/client";
+import { realtimeDebug } from "@/lib/realtime-debug-log";
 
 import { StreamTranscriptItem } from "@/modules/meetings/types";
 
-const summarizer = createAgent({
-    name: "summarizer",
-    system: `
+const openaiApiKey = (process.env.OPENAI_API_KEY ?? "").trim();
+const openaiClient = new OpenAI({ apiKey: openaiApiKey });
+
+const SUMMARIZER_SYSTEM_PROMPT = `
     You are an expert summarizer. You write readable, concise, simple content. You are given a transcript of a meeting and you need to summarize it.
 
 Use the following markdown structure for every output:
@@ -30,85 +32,160 @@ Example:
 #### Next Section
 - Feature X automatically does Y
 - Mention of integration with Z
-  `.trim(),
-    model: openai({ model: "gpt-4o", apiKey: process.env.OPENAI_API_KEY }),
-});
+  `.trim();
+
+function serializeError(error: unknown): unknown {
+    if (error instanceof Error) {
+        const errorWithExtras = error as Error & {
+            type?: unknown;
+            error?: unknown;
+        };
+
+        return {
+            name: error.name,
+            message: error.message,
+            stack: error.stack,
+            ...(errorWithExtras.type !== undefined
+                ? { type: errorWithExtras.type }
+                : {}),
+            ...(errorWithExtras.error !== undefined
+                ? { rawError: serializeError(errorWithExtras.error) }
+                : {}),
+        };
+    }
+
+    return error;
+}
+
+async function runStep<T>(
+    meetingId: string,
+    name: string,
+    fn: () => Promise<T>,
+): Promise<T> {
+    try {
+        return await fn();
+    } catch (error) {
+        realtimeDebug("error", "inngest-step-failed", {
+            meetingId,
+            step: name,
+            error: serializeError(error),
+        });
+        throw error;
+    }
+}
 
 export const meetingsProcessing = inngest.createFunction(
     { id: "meetings/processing" },
     { event: "meetings/processing" },
     async ({ event, step }) => {
-        const response = await step.run("fetch-transcript", async () => {
-            return fetch(event.data.transcriptUrl).then((res) => res.text());
+        const meetingId = event.data.meetingId;
+
+        realtimeDebug("info", "inngest-summary-started", {
+            meetingId,
+            transcriptUrl: event.data.transcriptUrl,
         });
 
-        const transcript = await step.run("parse-transcript", async () => {
-            return JSONL.parse<StreamTranscriptItem>(response);
-        });
+        const response = await step.run("fetch-transcript", () =>
+            runStep(meetingId, "fetch-transcript", async () => {
+                const res = await fetch(event.data.transcriptUrl);
+                if (!res.ok) {
+                    throw new Error(
+                        `transcript fetch failed: ${res.status} ${res.statusText}`,
+                    );
+                }
+                return res.text();
+            }),
+        );
 
-        const transcriptWithSpeakers = await step.run("add-speakers", async () => {
-            const speakerIds = [
-                ...new Set(transcript.map((item) => item.speaker_id)),
-            ];
+        const transcript = await step.run("parse-transcript", () =>
+            runStep(meetingId, "parse-transcript", async () =>
+                JSONL.parse<StreamTranscriptItem>(response),
+            ),
+        );
 
-            const userSpeakers = await db
-                .select()
-                .from(user)
-                .where(inArray(user.id, speakerIds))
-                .then((users) =>
-                    users.map((user) => ({
-                        ...user,
-                    }))
-                );
+        const transcriptWithSpeakers = await step.run("add-speakers", () =>
+            runStep(meetingId, "add-speakers", async () => {
+                const speakerIds = [
+                    ...new Set(transcript.map((item) => item.speaker_id)),
+                ];
 
-            const agentSpeakers = await db
-                .select()
-                .from(agents)
-                .where(inArray(agents.id, speakerIds))
-                .then((agents) =>
-                    agents.map((agent) => ({
-                        ...agent,
-                    }))
-                );
+                const userSpeakers = await db
+                    .select()
+                    .from(user)
+                    .where(inArray(user.id, speakerIds));
 
-            const speakers = [...userSpeakers, ...agentSpeakers];
+                const agentSpeakers = await db
+                    .select()
+                    .from(agents)
+                    .where(inArray(agents.id, speakerIds));
 
-            return transcript.map((item) => {
-                const speaker = speakers.find(
-                    (speaker) => speaker.id === item.speaker_id
-                );
+                const speakers = [...userSpeakers, ...agentSpeakers];
 
-                if (!speaker) {
+                return transcript.map((item) => {
+                    const speaker = speakers.find(
+                        (speaker) => speaker.id === item.speaker_id,
+                    );
+
+                    if (!speaker) {
+                        return {
+                            ...item,
+                            user: {
+                                name: "Unknown",
+                            },
+                        };
+                    }
+
                     return {
                         ...item,
                         user: {
-                            name: "Unknown",
+                            name: speaker.name,
                         },
                     };
-                }
-
-                return {
-                    ...item,
-                    user: {
-                        name: speaker.name,
-                    },
-                };
-            });
-        });
-
-        const { output } = await summarizer.run(
-            "Summarize the following transcript: " +
-            JSON.stringify(transcriptWithSpeakers)
+                });
+            }),
         );
 
-        await step.run("save-summary", async () => {
-            await db
-                .update(meetings)
-                .set({
-                    summary: (output[0] as TextMessage).content as string,
-                    status: "completed",
-                })
-                .where(eq(meetings.id, event.data.meetingId))
-        })
+        const summary = await step.run("summarize-transcript", () =>
+            runStep(meetingId, "summarize-transcript", async () => {
+                const completion = await openaiClient.chat.completions.create({
+                    model: "gpt-4o-mini",
+                    messages: [
+                        {
+                            role: "system",
+                            content: SUMMARIZER_SYSTEM_PROMPT,
+                        },
+                        {
+                            role: "user",
+                            content:
+                                "Summarize the following transcript: " +
+                                JSON.stringify(transcriptWithSpeakers),
+                        },
+                    ],
+                });
+
+                const content = completion.choices[0]?.message.content;
+                if (!content) {
+                    throw new Error("OpenAI summary returned empty content");
+                }
+                return content;
+            }),
+        );
+
+        await step.run("save-summary", () =>
+            runStep(meetingId, "save-summary", async () => {
+                await db
+                    .update(meetings)
+                    .set({
+                        summary,
+                        status: "completed",
+                    })
+                    .where(eq(meetings.id, meetingId));
+            }),
+        );
+
+        realtimeDebug("info", "inngest-summary-completed", {
+            meetingId,
+            summaryLength: summary.length,
+        });
     },
 );
