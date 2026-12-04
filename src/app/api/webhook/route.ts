@@ -9,7 +9,7 @@ import { ChatCompletionMessageParam } from "openai/resources/index.mjs";
 import type { RealtimeEventEnvelope, SessionConfig } from "@stream-io/openai-realtime-api";
 
 import { db } from "@/db";
-import { agents, meetings } from "@/db/schema";
+import { agents, meetings, meetingParticipants, user } from "@/db/schema";
 import {
   connectOpenAiAgent,
   probeConnectAgent,
@@ -19,6 +19,10 @@ import { inngest } from "@/inngest/client";
 import { generateAvatarUri } from "@/lib/avatar";
 import { streamChat } from "@/lib/stream-chat";
 import { realtimeDebug } from "@/lib/realtime-debug-log";
+import {
+  getParticipantUserId as readParticipantUserId,
+  isHostParticipant,
+} from "@/modules/meetings/lib/stream-webhook-payload";
 
 // trim() 防止 .env / Vercel 环境变量里的尾部换行符(\r\n)导致 key 无效
 const openaiApiKey = (process.env.OPENAI_API_KEY ?? "").trim();
@@ -66,6 +70,9 @@ type StreamWebhookPayload = Record<string, unknown> & {
     };
     participant?: {
         role?: string;
+        user?: {
+            id?: string;
+        };
     };
     message?: {
         text?: string;
@@ -111,6 +118,49 @@ function getEventTimestamp(payload: StreamWebhookPayload): Date {
         }
     }
     return new Date();
+}
+
+/**
+ * 参会者事件的用户 id：call.session_participant_joined / _left
+ * 把用户放在 `participant.user` 下面，不是顶层 `user`。
+ * 实现在 lib 里，方便写回归测试 —— 这个字段读错会让
+ * "在会人数"恒为 0，20 人上限静默失效。
+ */
+const getParticipantUserId = readParticipantUserId;
+
+/** 用 Stream 的响应头时间对齐时钟，避开本机时钟偏移。 */
+function getServerNow(dateHeader: string | null) {
+    return dateHeader
+        ? Math.floor(new Date(dateHeader).getTime() / 1000)
+        : Math.floor(Date.now() / 1000);
+}
+
+/**
+ * 多人会议下给智能体的补充指令。
+ *
+ * 刻意"追加"而不是"替换"用户自己写的 instructions —— 用户的设定优先级更高。
+ * 注意这里不能承诺"能听出是谁在说话"：Realtime 会话拿到的是混音音频，
+ * 说话人区分靠的是 Stream 转写的 speaker_id（见发言表）。
+ */
+function buildRealtimeInstructions(
+    agentInstructions: string,
+    participantNames: string[],
+) {
+    const roster =
+        participantNames.length > 0
+            ? `\n\nPeople in this meeting: ${participantNames.join(", ")}.`
+            : "";
+
+    const multiplayerPolicy = `
+
+--- Multi-party meeting rules ---
+1. This may be a multi-party meeting: people can join or leave at any time, and several people may speak at once.
+2. Keep answers short and reply to the person who spoke last; if several people talk at the same time, ask them to take turns.
+3. Do not respond to every single remark — only speak when you are asked, or when the topic is directly relevant to you.
+4. You hear mixed audio and may not be able to tell who is speaking. If you are unsure, simply ask "who is speaking?", and never guess or pretend to know.
+5. If you cannot hear clearly or get interrupted, politely ask the person to repeat — never make content up.${roster}`;
+
+    return `${agentInstructions}${multiplayerPolicy}`;
 }
 
 function decodeWebhookBody(rawBody: Buffer, contentEncoding?: string | null) {
@@ -417,7 +467,9 @@ async function probeInvalidOpenAiKey(meetingId: string) {
 async function joinRealtimeAgent(
     meetingId: string,
     agentId: string,
+    agentName: string,
     agentInstructions: string,
+    participantNames: string[],
 ) {
     if (activeAgentConnections.has(meetingId)) {
         realtimeDebug("info", "join-skipped", {
@@ -430,24 +482,32 @@ async function joinRealtimeAgent(
     try {
         const call = streamVideo.video.call("default", meetingId);
 
-        // 确保 agent 用户在 Stream 里存在
+        // 确保 agent 用户在 Stream 里存在。
+        // 名字必须是真实的智能体名：Stream 的转写按 speaker_id 归属说话人，
+        // 这里写死 "AI Agent" 会让发言表认不出智能体是谁。
         const upsertResult = await streamVideo.upsertUsers([{
             id: agentId,
-            name: "AI Agent",
+            name: agentName,
             role: "user",
+            image: generateAvatarUri({
+                seed: agentName,
+                variant: "botttsNeutral",
+            }),
         }]);
 
         // Use Stream's response Date header as the authoritative clock, then
         // backdate iat so a fast machine clock cannot trigger code 42.
-        const dateHeader = upsertResult.metadata.responseHeaders.get("date");
-        const streamServerNow = dateHeader
-            ? Math.floor(new Date(dateHeader).getTime() / 1000)
-            : Math.floor(Date.now() / 1000);
+        const streamServerNow = getServerNow(
+            upsertResult.metadata.responseHeaders.get("date"),
+        );
 
         // 会话配置在 connect() 之前合并，第一次 session.update 就会带上
         // server_vad 轮转检测和输入转录，用来确认模型是否听到用户声音。
         const sessionConfig: SessionConfig = {
-            instructions: agentInstructions,
+            instructions: buildRealtimeInstructions(
+                agentInstructions,
+                participantNames,
+            ),
             turn_detection: { type: "server_vad" },
             input_audio_transcription: { model: "gpt-4o-mini-transcribe" },
         };
@@ -505,6 +565,65 @@ async function joinRealtimeAgent(
         });
         await diagnoseOpenAiRealtime();
         await probeInvalidOpenAiKey(meetingId);
+    }
+}
+
+/** 记录某人进入会议；智能体自身不进参会名单。 */
+async function markParticipantJoined(meetingId: string, userId: string) {
+    const [existingMeeting] = await db
+        .select({ id: meetings.id, agentId: meetings.agentId, userId: meetings.userId })
+        .from(meetings)
+        .where(eq(meetings.id, meetingId));
+
+    if (!existingMeeting) return;
+    if (existingMeeting.agentId === userId) return;
+
+    await db
+        .insert(meetingParticipants)
+        .values({
+            meetingId: existingMeeting.id,
+            userId,
+            role: existingMeeting.userId === userId ? "owner" : "participant",
+        })
+        .onConflictDoUpdate({
+            target: [meetingParticipants.meetingId, meetingParticipants.userId],
+            set: { leftAt: null },
+        });
+
+    realtimeDebug("info", "participant-joined", { meetingId, userId });
+}
+
+/** 记录某人离开会议。 */
+async function markParticipantLeft(meetingId: string, userId: string) {
+    await db
+        .update(meetingParticipants)
+        .set({ leftAt: new Date() })
+        .where(
+            and(
+                eq(meetingParticipants.meetingId, meetingId),
+                eq(meetingParticipants.userId, userId),
+            ),
+        );
+
+    realtimeDebug("info", "participant-left", { meetingId, userId });
+}
+
+/** 已知参会者姓名，注入给智能体当花名册。 */
+async function getParticipantNames(meetingId: string) {
+    try {
+        const rows = await db
+            .select({ name: user.name })
+            .from(meetingParticipants)
+            .innerJoin(user, eq(meetingParticipants.userId, user.id))
+            .where(eq(meetingParticipants.meetingId, meetingId));
+
+        return [...new Set(rows.map((row) => row.name).filter(Boolean))];
+    } catch (error) {
+        console.error("[webhook] failed to read participant names", {
+            meetingId,
+            error: serializeError(error),
+        });
+        return [];
     }
 }
 
@@ -572,9 +691,17 @@ async function activateMeetingAgent(meetingId: string, eventTimestamp: Date) {
             return;
         }
 
+        const participantNames = await getParticipantNames(meetingId);
+
         await Promise.all([
             startCallRecording(meetingId),
-            joinRealtimeAgent(meetingId, existingAgent.id, existingAgent.instructions),
+            joinRealtimeAgent(
+                meetingId,
+                existingAgent.id,
+                existingAgent.name,
+                existingAgent.instructions,
+                participantNames,
+            ),
         ]);
     } catch (error) {
         console.error("[webhook] failed to activate meeting agent", {
@@ -685,27 +812,81 @@ export async function POST(req: NextRequest) {
         // take longer than Stream waits. A slow ACK triggers retries that
         // duplicate the agent join and kick the first connection.
         void activateMeetingAgent(meetingId, getEventTimestamp(payload));
+        // 续命：activateMeetingAgent 是 void 出去的，里面的 OpenAI Realtime
+        // 握手（国内走 VPN，实测要 5~7 秒）必须等它跑完。本地 next dev 进程
+        // 常驻还好，一旦部署到 serverless，响应一发出去实例就可能被冻结，
+        // 握手会被中途掐断 —— 而且不会抛错，表现就是"智能体没进会议也没报错"。
+        // 代价：webhook 响应被拖 20 秒，Stream 会因此重试（重试由
+        // activeAgentConnections / 会议状态双重去重兜住）。
         console.log("⏳ 正在为函数续命 20 秒，观察 AI 表现...");
         await new Promise((resolve) => setTimeout(resolve, 20000));
         return NextResponse.json({ status: "ok" });
-    } else if (eventType === "call.session_participant_left") {
+    } else if (eventType === "call.session_participant_joined") {
         const meetingId = getMeetingId(payload);
+        const userId = getParticipantUserId(payload);
 
         if (!meetingId) {
             return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
         }
 
-        // End the call only when the host (admin) leaves. A failed agent join
-        // also fires participant_left and must not kill the whole call.
-        if (payload.participant?.role === "admin") {
-            const call = streamVideo.video.call("default", meetingId);
-            await call.end().catch((error) => {
-                console.error("[webhook] failed to end call after host left", {
+        if (userId) {
+            await markParticipantJoined(meetingId, userId).catch((error) => {
+                console.error("[webhook] failed to record participant join", {
                     meetingId,
+                    userId,
                     error: serializeError(error),
                 });
             });
         }
+
+        return NextResponse.json({ status: "ok" });
+    } else if (eventType === "call.session_participant_left") {
+        const meetingId = getMeetingId(payload);
+        const userId = getParticipantUserId(payload);
+
+        if (!meetingId) {
+            return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
+        }
+
+        if (userId) {
+            await markParticipantLeft(meetingId, userId).catch((error) => {
+                console.error("[webhook] failed to record participant leave", {
+                    meetingId,
+                    userId,
+                    error: serializeError(error),
+                });
+            });
+        }
+
+        // 发起人（admin）离开即结束整场会议；其他人离开只影响自己。
+        // 智能体连接失败/断开也会触发 participant_left，但它不是 admin，
+        // 这里再额外排除一次，避免将来它被配置成 admin 时误结束会议。
+        try {
+            const [existingMeeting] = await db
+                .select({ agentId: meetings.agentId })
+                .from(meetings)
+                .where(eq(meetings.id, meetingId));
+
+            const isAgentLeaving = !!userId && existingMeeting?.agentId === userId;
+
+            if (isHostParticipant(payload) && !isAgentLeaving) {
+                const call = streamVideo.video.call("default", meetingId);
+                await call.end().catch((error) => {
+                    console.error("[webhook] failed to end call after host left", {
+                        meetingId,
+                        error: serializeError(error),
+                    });
+                });
+            }
+        } catch (error) {
+            console.error("[webhook] failed to evaluate host leave", {
+                meetingId,
+                userId,
+                error: serializeError(error),
+            });
+        }
+
+        // 同上：参与者离场会连带结束通话，这里同样给后台收尾留出时间。
         console.log("⏳ 正在为函数续命 20 秒，观察 AI 表现...");
         await new Promise((resolve) => setTimeout(resolve, 20000));
         return NextResponse.json({ status: "ok" });
@@ -863,6 +1044,7 @@ export async function POST(req: NextRequest) {
             });
         }
     }
+    // 同上：其余事件（转写/录制就绪、聊天消息等）也保持到响应发出为止。
     console.log("⏳ 正在为函数续命 20 秒，观察 AI 表现...");
     await new Promise((resolve) => setTimeout(resolve, 20000));
     return NextResponse.json({ status: "ok" });
@@ -871,6 +1053,6 @@ export async function POST(req: NextRequest) {
 // 在原来的 POST 函数下面，增加这一段
 export async function GET() {
     return NextResponse.json({
-        message: "你好！我是 Webhook 接口，我正活着呢。请用 POST 方法给我发信！"
+        message: "Webhook endpoint is alive. Please send a POST request."
     });
 }

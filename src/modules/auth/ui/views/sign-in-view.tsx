@@ -25,7 +25,12 @@ const formSchema = z.object({
     password: z.string().min(1, { message: "Password is required" })
 })
 
-export const SignInView = () => {
+interface Props {
+    /** 登录成功后跳回哪里；受邀者会带着 /call/<id> 进来。 */
+    callbackUrl?: string;
+}
+
+export const SignInView = ({ callbackUrl = "/" }: Props) => {
     const router = useRouter();
     const [error, setError] = useState<string | null>(null)
     const [pending, setPending] = useState(false)
@@ -46,12 +51,12 @@ export const SignInView = () => {
             {
                 email: data.email,
                 password: data.password,
-                callbackURL: "/",
+                callbackURL: callbackUrl,
             },
             {
                 onSuccess: () => {
                     setPending(false)
-                    router.push("/")
+                    router.push(callbackUrl)
                 },
                 onError: ({ error }) => {
                     setPending(false)
@@ -71,7 +76,7 @@ export const SignInView = () => {
         authClient.signIn.social(
             {
                 provider: provider,
-                callbackURL: "/",
+                callbackURL: callbackUrl,
             },
             {
                 onSuccess: () => {
@@ -174,7 +179,10 @@ export const SignInView = () => {
                                 </div>
                                 <div className="text-center text-sm">
                                     Don&apos;t have an account?{" "}
-                                    <Link href="/sign-up" className="underline underline-offset-4">
+                                    <Link
+                                        href={`/sign-up?callbackUrl=${encodeURIComponent(callbackUrl)}`}
+                                        className="underline underline-offset-4"
+                                    >
                                         sign up
                                     </Link>
                                 </div>

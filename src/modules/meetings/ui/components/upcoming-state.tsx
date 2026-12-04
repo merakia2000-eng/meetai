@@ -4,6 +4,8 @@ import { VideoIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/empty-state"
 
+import { InviteMeetingButton } from "./invite-meeting-button"
+
 interface Props {
     meetingId: string;
 }
@@ -19,6 +21,11 @@ export const UpcomingState = ({
                 description="Once you start this meeting, a summary will appear here"
             />
             <div className="flex flex-col-reverse lg:flex-row lg:justify-center items-center gap-2 w-full">
+                <InviteMeetingButton
+                    meetingId={meetingId}
+                    variant="secondary"
+                    className="w-full lg:w-auto"
+                />
                 <Button asChild className="w-full lg:w-auto">
                     <Link href={`/call/${meetingId}`}>
                         <VideoIcon />

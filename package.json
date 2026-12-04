@@ -7,6 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "check:segments": "node --experimental-strip-types scripts/check-transcript-segments.ts",
+    "check:invite": "tsx --require ./scripts/preload-server-only.cjs scripts/check-invite-flow.ts",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
     "dev:webhook": "ngrok http --url=coerce-bouncy-delirium.ngrok-free.dev 3000"

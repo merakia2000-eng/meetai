@@ -1,5 +1,4 @@
-import { create } from "domain";
-import { pgTable, text, timestamp, boolean, index, pgEnum } from "drizzle-orm/pg-core";
+import { pgTable, text, timestamp, boolean, index, uniqueIndex, pgEnum } from "drizzle-orm/pg-core";
 import { nanoid } from "nanoid";
 
 export const user = pgTable("user", {
@@ -106,6 +105,36 @@ export const meetings = pgTable("meetings", {
     transcriptUrl: text("transcript_url"),
     recordingUrl: text("recording_url"),
     summary: text("summary"),
+    // JSON string of MergedSegment[] — see src/modules/meetings/lib/transcript-segments.ts
+    segments: text("segments"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
     updatedAt: timestamp("updated_at").notNull().defaultNow(),
 })
+
+export const participantRole = pgEnum("participant_role", [
+    "owner",
+    "participant",
+])
+
+export const meetingParticipants = pgTable("meeting_participants", {
+    id: text("id")
+        .primaryKey()
+        .$defaultFn(() => nanoid()),
+    meetingId: text("meeting_id")
+        .notNull()
+        .references(() => meetings.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+        .notNull()
+        .references(() => user.id, { onDelete: "cascade" }),
+    role: participantRole("role").notNull().default("participant"),
+    joinedAt: timestamp("joined_at").notNull().defaultNow(),
+    leftAt: timestamp("left_at"),
+},
+    (table) => [
+        index("meeting_participants_meetingId_idx").on(table.meetingId),
+        uniqueIndex("meeting_participants_meeting_user_idx").on(
+            table.meetingId,
+            table.userId,
+        ),
+    ],
+)

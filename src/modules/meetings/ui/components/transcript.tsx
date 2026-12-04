@@ -13,18 +13,22 @@ import { generateAvatarUri } from "@/lib/avatar";
 
 interface Props {
     meetingId: string;
+    /** 只看某个发言人的转写；null 表示全部。 */
+    speakerId?: string | null;
 }
 
 
 // sk-e78ae8b238f64c1eafa403425a861958
-export const Transcript = ({ meetingId }: Props) => {
+export const Transcript = ({ meetingId, speakerId = null }: Props) => {
     const trpc = useTRPC();
     const { data } = useQuery(trpc.meetings.getTranscript.queryOptions({ id: meetingId }))
 
     const [searchQuery, setSearchQuery] = useState("");
-    const filteredData = (data ?? []).filter((item) =>
-        item.text.toString().toLowerCase().includes(searchQuery.toLowerCase())
-    );
+    const filteredData = (data ?? [])
+        .filter((item) => !speakerId || item.speaker_id === speakerId)
+        .filter((item) =>
+            item.text.toString().toLowerCase().includes(searchQuery.toLowerCase())
+        );
 
     return (
         <div className="bg-white rounded-lg border px-4 py-5 flex flex-col gap-y-4 w-full">

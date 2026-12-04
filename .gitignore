@@ -40,3 +40,15 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# 本地 AI 助手的工作目录（会话记忆等），不属于项目代码
+.workbuddy/
+
+# 个人笔记（面试准备、复盘等），不进仓库
+*-面试准备.md
+*-面试*.md
+*-复盘.md
+
+# 编辑器
+.vscode/
+.idea/
