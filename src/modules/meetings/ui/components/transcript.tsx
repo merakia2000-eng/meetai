@@ -17,8 +17,6 @@ interface Props {
     speakerId?: string | null;
 }
 
-
-// sk-e78ae8b238f64c1eafa403425a861958
 export const Transcript = ({ meetingId, speakerId = null }: Props) => {
     const trpc = useTRPC();
     const { data } = useQuery(trpc.meetings.getTranscript.queryOptions({ id: meetingId }))
