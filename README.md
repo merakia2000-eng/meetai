@@ -132,6 +132,9 @@ connected                ← 智能体接入成功（国内走代理大约 5~8 �
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new).
 Check out the [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
 
-> 部署到 Vercel 时注意两点：
+> 部署到 Vercel 时注意三点：
 > 1. 生产环境不要把 `INNGEST_DEV` 设为 `1`（那是本地开发用的），Webhook 地址要指向正式域名，不再需要 ngrok；
-> 2. `logs/` 目录只用于本地调试（`realtimeDebug` 写文件），在 Serverless 上文件系统只读，日志要看平台控制台。
+> 2. `logs/` 目录只用于本地调试（`realtimeDebug` 写文件），在 Serverless 上文件系统只读，日志要看平台控制台；
+> 3. **自动部署目前是关闭的**（`vercel.json` 里 `git.deploymentEnabled: false`），
+>    push 到任何分支都不会触发部署。需要上线时把该值改为 `true` 再推一次，
+>    或在本地执行 `npx vercel --prod` 手动发布 —— 开发期请保持关闭，避免半成品覆盖线上演示地址。
