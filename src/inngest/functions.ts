@@ -7,6 +7,10 @@ import { agents, meetings, user } from "@/db/schema";
 import { inngest } from "@/inngest/client";
 import { realtimeDebug } from "@/lib/realtime-debug-log";
 
+import {
+    mergeSegments,
+    serializeSegments,
+} from "@/modules/meetings/lib/transcript-segments";
 import { StreamTranscriptItem } from "@/modules/meetings/types";
 
 const openaiApiKey = (process.env.OPENAI_API_KEY ?? "").trim();
@@ -180,6 +184,33 @@ export const meetingsProcessing = inngest.createFunction(
                         status: "completed",
                     })
                     .where(eq(meetings.id, meetingId));
+            }),
+        );
+
+        // 结构化发言段落库：发言表（谁说了多久、说了几句）与逐段发言人归属
+        // 都读这一列，避免每次打开纪要页都重新下载并解析一遍转写文件。
+        await step.run("persist-segments", () =>
+            runStep(meetingId, "persist-segments", async () => {
+                const [meeting] = await db
+                    .select({ agentId: meetings.agentId })
+                    .from(meetings)
+                    .where(eq(meetings.id, meetingId));
+
+                const segments = mergeSegments({
+                    stream: transcript,
+                    agentId: meeting?.agentId,
+                });
+
+                await db
+                    .update(meetings)
+                    .set({ segments: serializeSegments(segments) })
+                    .where(eq(meetings.id, meetingId));
+
+                realtimeDebug("info", "segments-persisted", {
+                    meetingId,
+                    segmentCount: segments.length,
+                    speakerCount: new Set(segments.map((item) => item.speaker_id)).size,
+                });
             }),
         );
 

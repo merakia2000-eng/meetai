@@ -32,6 +32,11 @@ export const MeetingIdView = ({ meetingId }: Props) => {
         "The following action will remove this meeting"
     )
 
+    const [LeaveConfirmation, confirmLeave] = useConfirm(
+        "Leave this meeting?",
+        "It will be removed from your list. The host's meeting, summary and recording stay untouched.",
+    )
+
 
     const { data } = useSuspenseQuery(
         trpc.meetings.getOne.queryOptions({ id: meetingId })
@@ -57,6 +62,24 @@ export const MeetingIdView = ({ meetingId }: Props) => {
         await removeMeeting.mutateAsync({ id: meetingId });
     };
 
+    // 受邀者没有删除权限（会议属于创建者），只能把自己从这场会议里移出去。
+    const leaveMeeting = useMutation(
+        trpc.meetings.leave.mutationOptions({
+            onSuccess: async () => {
+                await queryClient.invalidateQueries(trpc.meetings.getMany.queryOptions({}));
+                router.push("/meetings");
+            },
+        })
+    );
+
+    const handleLeaveMeeting = async () => {
+        const ok = await confirmLeave();
+
+        if (!ok) return;
+
+        await leaveMeeting.mutateAsync({ id: meetingId });
+    };
+
     const isActive = data.status === "active";
     const isUpcoming = data.status === "upcoming";
     const isCancelled = data.status === "cancelled";
@@ -66,17 +89,21 @@ export const MeetingIdView = ({ meetingId }: Props) => {
     return (
         <>
             <RemoveConfirmation />
-            <UpdateMeetingDialog
-                open={UpdateMeetingDialogOpen}
-                onOpenChange={setUpdateMeetingDialogOpen}
-                initialValues={data}
-            />
+            <LeaveConfirmation />
+            {data.isOwner && (
+                <UpdateMeetingDialog
+                    open={UpdateMeetingDialogOpen}
+                    onOpenChange={setUpdateMeetingDialogOpen}
+                    initialValues={data}
+                />
+            )}
             <div className="flex-1 py-4 px-4 md:px-8 flex flex-col gap-y-4">
                 <MeetingIdViewHeader
                     meetingId={meetingId}
                     meetingName={data.name}
-                    onEdit={() => setUpdateMeetingDialogOpen(true)}
-                    onRemove={handleRemoveMeeting}
+                    onEdit={data.isOwner ? () => setUpdateMeetingDialogOpen(true) : undefined}
+                    onRemove={data.isOwner ? handleRemoveMeeting : undefined}
+                    onLeave={data.isOwner ? undefined : handleLeaveMeeting}
                 />
                 {isCancelled && <CancelledState />}
                 {isProcessing && <ProcessingState />}

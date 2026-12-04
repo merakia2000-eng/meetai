@@ -1,11 +1,13 @@
 import Link from "next/link";
 import Markdown from "react-markdown";
+import { useState } from "react";
 import {
     SparklesIcon,
     FileTextIcon,
     BookOpenTextIcon,
     FileVideoIcon,
     ClockFadingIcon,
+    UsersIcon,
 } from "lucide-react";
 import { format } from "date-fns";
 
@@ -19,12 +21,17 @@ import { formatDuration } from "@/lib/utils";
 import { Transcript } from "./transcript";
 import { ChatProvider } from "./chat-provider";
 import { GeneratedAvatar } from "@/components/generated-avtar";
+import { SpeakerList } from "./speaker-list";
+import { ParticipantsList } from "./participants-list";
 
 interface Props {
     data: MeetingGetOne;
 }
 
 export const CompletedState = ({ data }: Props) => {
+    // 由发言表选中的发言人，转写标签页据此过滤。
+    const [speakerId, setSpeakerId] = useState<string | null>(null);
+
     return (
         <div className="flex flex-col gap-y-4">
             <Tabs defaultValue="summary">
@@ -37,6 +44,13 @@ export const CompletedState = ({ data }: Props) => {
                             >
                                 <BookOpenTextIcon />
                                 Summary
+                            </TabsTrigger>
+                            <TabsTrigger
+                                value="speakers"
+                                className="text-muted-foreground rounded-none bg-background data-[state=active]:shadow-none border-b-2 border-transparent data-[state=active]:border-b-primary data-[state=active]:text-accent-foreground h-full hover:text-accent-foreground"
+                            >
+                                <UsersIcon />
+                                Speakers
                             </TabsTrigger>
                             <TabsTrigger
                                 value="transcript"
@@ -66,8 +80,22 @@ export const CompletedState = ({ data }: Props) => {
                 <TabsContent value="chat">
                     <ChatProvider meetingId={data.id} meetingName={data.name} />
                 </TabsContent>
+                <TabsContent value="speakers">
+                    <div className="flex flex-col gap-y-4 lg:flex-row lg:items-start">
+                        <div className="flex-1 flex flex-col gap-y-4">
+                            <SpeakerList
+                                meetingId={data.id}
+                                selectedSpeakerId={speakerId}
+                                onSelectSpeaker={setSpeakerId}
+                            />
+                        </div>
+                        <div className="lg:w-80 shrink-0">
+                            <ParticipantsList meetingId={data.id} />
+                        </div>
+                    </div>
+                </TabsContent>
                 <TabsContent value="transcript">
-                    <Transcript meetingId={data.id} />
+                    <Transcript meetingId={data.id} speakerId={speakerId} />
                 </TabsContent>
                 <TabsContent value="recording">
                     <div className="bg-white rounded-lg border px-4 py-5">
@@ -83,17 +111,30 @@ export const CompletedState = ({ data }: Props) => {
                         <div className="px-4 py-5 gap-y-5 flex flex-col col-span-5">
                             <h2 className="text-2xl font-medium capitalize">{data.name}</h2>
                             <div className="flex gap-x-2 items-center">
-                                <Link
-                                    href={`/agents/${data.agent.id}`}
-                                    className="flex items-center gap-x-2 underline underline-offset-4 capitalize"
-                                >
-                                    <GeneratedAvatar
-                                        variant="botttsNeutral"
-                                        seed={data.agent.name}
-                                        className="size-5"
-                                    />
-                                    {data.agent.name}
-                                </Link>{" "}
+                                {/* 受邀者看不到别人的 Agent 详情页（/agents 是 owner 过滤的），
+                                    所以对他们只展示名字，不给链接。 */}
+                                {data.isOwner ? (
+                                    <Link
+                                        href={`/agents/${data.agent.id}`}
+                                        className="flex items-center gap-x-2 underline underline-offset-4 capitalize"
+                                    >
+                                        <GeneratedAvatar
+                                            variant="botttsNeutral"
+                                            seed={data.agent.name}
+                                            className="size-5"
+                                        />
+                                        {data.agent.name}
+                                    </Link>
+                                ) : (
+                                    <span className="flex items-center gap-x-2 capitalize">
+                                        <GeneratedAvatar
+                                            variant="botttsNeutral"
+                                            seed={data.agent.name}
+                                            className="size-5"
+                                        />
+                                        {data.agent.name}
+                                    </span>
+                                )}{" "}
                                 <p>{data.startedAt ? format(data.startedAt, "PPP") : ""}</p>
                             </div>
                             <div className="flex gap-x-2 items-center">

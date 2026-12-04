@@ -9,6 +9,7 @@ import {
     ClockFadingIcon,
     CornerDownRightIcon,
     LoaderIcon,
+    UserPlusIcon,
 } from "lucide-react"
 
 import { cn, formatDuration } from "@/lib/utils";
@@ -39,7 +40,19 @@ export const columns: ColumnDef<MeetingGetMany[number]>[] = [
         header: "Meeting Name",
         cell: ({ row }) => (
             <div className="flex flex-col gap-y-1">
-                <span className="font-semibold capitalize">{row.original.name}</span>
+                <div className="flex items-center gap-x-2">
+                    <span className="font-semibold capitalize">{row.original.name}</span>
+                    {/* 受邀参加的会议跟自建会议混在同一个列表里，用徽章区分。 */}
+                    {!row.original.isOwner && (
+                        <Badge
+                            variant="outline"
+                            className="gap-x-1 text-[10px] font-normal text-muted-foreground"
+                        >
+                            <UserPlusIcon className="size-3" />
+                            Invited
+                        </Badge>
+                    )}
+                </div>
                 <div className="flex items-center gap-x-2">
                     <div className="flex items-center gap-x-1">
                         <CornerDownRightIcon className="size-3 text-muted-foreground" />
