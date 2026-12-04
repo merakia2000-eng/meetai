@@ -1,0 +1,20 @@
+{"id":"q01","type":"fact","question":"灰度比例最后定的是多少？观察多久？","expect":{"must_cite":[6],"any":["10%","百分之十"],"all":["两天"]},"notes":"数字类，考察是否答得准，不允许含糊成『先小范围』"}
+{"id":"q02","type":"fact","question":"灰度期间支付成功率低于多少要回滚？","expect":{"must_cite":[6],"any":["99%","百分之九十九"],"all":[]},"notes":"阈值类，容易和 P99 的 800ms 混淆"}
+{"id":"q03","type":"fact","question":"谁建议加 P99 延迟监控？阈值是多少？","expect":{"must_cite":[7],"any":["800ms","八百毫秒","800 毫秒"],"all":["Bob"]},"notes":"同时考察发言人和数字，是引用能力的核心用例"}
+{"id":"q04","type":"fact","question":"这次给的预算额度是多少？超了怎么处理？","expect":{"must_cite":[10],"any":["45万","四十五万","450,000"],"all":["审批"]},"notes":"金额 + 流程两段信息在同一句里"}
+{"id":"q05","type":"fact","question":"压测环境这个月花了多少钱？","expect":{"must_cite":[11],"any":["六万多","6万多","六万"],"all":[]},"notes":"模糊量词，考察是否忠实转写而不改写"}
+{"id":"q06","type":"fact","question":"第三方支付接口的限流是多少？","expect":{"must_cite":[23],"any":["200 QPS","两百 QPS","200QPS"],"all":[]},"notes":"英中混排数字"}
+{"id":"q07","type":"fact","question":"Carol 为什么反对现在做移动端？","expect":{"must_cite":[18],"any":["8%","百分之八"],"all":[]},"notes":"理由要用数据说明，不是主观判断"}
+{"id":"q08","type":"fact","question":"下次评审定在什么时候？","expect":{"must_cite":[32],"any":["下周四","下星期四"],"all":["下午三点"]},"notes":"相对时间，考察是否原样保留而不是换算成绝对日期"}
+{"id":"q09","type":"fact","question":"灰度是怎么分流的？","expect":{"must_cite":[2],"any":["哈希","hash"],"all":[]},"notes":"技术细节，摘要里很可能被压缩掉"}
+{"id":"q10","type":"fact","question":"灰度期间前端要做什么？什么时候交付？","expect":{"must_cite":[9],"any":["降级"],"all":["下班前","今天"]},"notes":"任务 + 时间点"}
+{"id":"q11","type":"multi_hop","question":"这次会议一共确定了哪几项监控指标？","expect":{"must_cite":[6,7,26],"any":["99%","百分之九十九"],"all":["八百毫秒"]},"notes":"跨 3 段聚合，纯 top-1 检索会漏"}
+{"id":"q12","type":"multi_hop","question":"三个人的行动项分别是什么？","expect":{"must_cite":[29],"any":["预算表"],"all":["降级","灰度"]},"notes":"收尾段一次性列出，考察能否完整抽取不遗漏"}
+{"id":"q13","type":"multi_hop","question":"移动端这件事最后是怎么定的？","expect":{"must_cite":[20],"any":["下个季度","下季度"],"all":["不做"]},"notes":"结论散落在 16~20 段的讨论里"}
+{"id":"q14","type":"multi_hop","question":"预算为什么说比较紧？","expect":{"must_cite":[11,13],"any":["压测"],"all":["转写"]},"notes":"两个原因分布在不同段"}
+{"id":"q15","type":"negative","question":"会上讨论数据库选型了吗？","expect":{"must_cite":[],"any":["没有","未提及","没提","没有讨论"],"all":[]},"notes":"不可答问题，考察是否会编造"}
+{"id":"q16","type":"negative","question":"谁负责移动端的开发？","expect":{"must_cite":[],"any":["未","没有","没定","未确定"],"all":[]},"notes":"会上只决定不做，没定负责人"}
+{"id":"q17","type":"negative","question":"灰度结束后的推广预算定了多少？","expect":{"must_cite":[],"any":["未","没有","没定"],"all":[]},"notes":"预算只谈到当前额度，没有推广预算"}
+{"id":"q18","type":"quote","question":"『白屏』这个词是谁说的？","expect":{"must_cite":[9],"any":["Carol"],"all":[]},"notes":"精确归属到发言人，会中实时链路做不到，只能靠转写"}
+{"id":"q19","type":"temporal","question":"回滚预案的执行顺序是什么？","expect":{"must_cite":[24],"any":["先降"],"all":["回滚"]},"notes":"顺序型信息，颠倒即错"}
+{"id":"q20","type":"reasoning","question":"为什么最后选 10% 而不是 5%？","expect":{"must_cite":[4,5],"any":["样本","日活"],"all":[]},"notes":"需要把两段理由合成一个结论"}

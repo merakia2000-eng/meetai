@@ -1,0 +1,33 @@
+{"index":0,"speaker_id":"alice","speaker_name":"Alice","text":"人都到齐了，我们开始。今天两件事：下周的灰度发布方案，还有预算的最终确认。先请 Bob 过一下后端的完成度。","start_ts":0,"stop_ts":18000}
+{"index":1,"speaker_id":"bob","speaker_name":"Bob","text":"后端主链路已经通了，支付回调、订单幂等、新的计费口径都上了预发环境。压测还没做，特别是第三方支付那块，我心里没底。","start_ts":18000,"stop_ts":42000}
+{"index":2,"speaker_id":"carol","speaker_name":"Carol","text":"前端灰度开关接好了，按用户 ID 哈希分流。移动端 H5 还没动，现在只有 PC Web。","start_ts":42000,"stop_ts":62000}
+{"index":3,"speaker_id":"alice","speaker_name":"Alice","text":"先说灰度比例。我倾向保守，先放百分之五，跑一周看看。","start_ts":62000,"stop_ts":78000}
+{"index":4,"speaker_id":"bob","speaker_name":"Bob","text":"百分之五我担心样本不够。我们日活两万多，百分之五一天就一千人，支付链路的异常根本跑不出来。","start_ts":78000,"stop_ts":100000}
+{"index":5,"speaker_id":"carol","speaker_name":"Carol","text":"同意 Bob。而且按用户哈希分，百分之五只能覆盖几十个企业客户，B 端的问题暴露不出来。","start_ts":100000,"stop_ts":118000}
+{"index":6,"speaker_id":"alice","speaker_name":"Alice","text":"那就百分之十，观察两天。支付成功率低于百分之九十九立刻回滚，这块我盯。","start_ts":118000,"stop_ts":138000}
+{"index":7,"speaker_id":"bob","speaker_name":"Bob","text":"两天可以。建议加一个监控项：回调延迟的 P99，超过八百毫秒就报警。","start_ts":138000,"stop_ts":156000}
+{"index":8,"speaker_id":"alice","speaker_name":"Alice","text":"行，加进去。Carol，灰度期间前端要做什么？","start_ts":156000,"stop_ts":170000}
+{"index":9,"speaker_id":"carol","speaker_name":"Carol","text":"要加一个降级提示页。万一后端回滚，用户看到的是明确提示，不是白屏。这个我今天下班前能给。","start_ts":170000,"stop_ts":192000}
+{"index":10,"speaker_id":"alice","speaker_name":"Alice","text":"好。第二件事，预算。财务给的额度是四十五万，包含云资源和第三方服务，超出要重新走审批。","start_ts":192000,"stop_ts":210000}
+{"index":11,"speaker_id":"bob","speaker_name":"Bob","text":"四十五万有点紧。光压测环境这个月就烧了六万多，再加上实时转写的费用，我算到年底会超。","start_ts":210000,"stop_ts":234000}
+{"index":12,"speaker_id":"alice","speaker_name":"Alice","text":"实时转写这块现在一个月多少？","start_ts":234000,"stop_ts":252000}
+{"index":13,"speaker_id":"bob","speaker_name":"Bob","text":"按分钟计费，一场一小时的会大概三块多，一个月三百场，差不多一千块。","start_ts":252000,"stop_ts":268000}
+{"index":14,"speaker_id":"alice","speaker_name":"Alice","text":"这个量还能接受。先不动转写，超支的部分从云资源里挤。Bob 你出一版细的预算表。","start_ts":268000,"stop_ts":288000}
+{"index":15,"speaker_id":"bob","speaker_name":"Bob","text":"可以，我周三前给。","start_ts":288000,"stop_ts":304000}
+{"index":16,"speaker_id":"carol","speaker_name":"Carol","text":"说到排期，我想提一下移动端。产品那边一直在催，但我认为现在不该做。","start_ts":304000,"stop_ts":324000}
+{"index":17,"speaker_id":"alice","speaker_name":"Alice","text":"理由呢？","start_ts":324000,"stop_ts":338000}
+{"index":18,"speaker_id":"carol","speaker_name":"Carol","text":"我们看了埋点，移动端访问占比只有百分之八，而且集中在查看纪要这一种行为。现在做等于为了百分之八重写一套交互。","start_ts":338000,"stop_ts":362000}
+{"index":19,"speaker_id":"bob","speaker_name":"Bob","text":"我同意。移动端真要做得先有响应式，现在硬做会拖慢主版本。","start_ts":362000,"stop_ts":380000}
+{"index":20,"speaker_id":"alice","speaker_name":"Alice","text":"那移动端先放到下个季度，本轮不做。Carol 你把这个结论同步给产品，顺便把埋点数据附上。","start_ts":380000,"stop_ts":402000}
+{"index":21,"speaker_id":"carol","speaker_name":"Carol","text":"好，我今天发群里。","start_ts":402000,"stop_ts":414000}
+{"index":22,"speaker_id":"alice","speaker_name":"Alice","text":"还有一个风险，第三方支付的接口限流是多少？","start_ts":414000,"stop_ts":432000}
+{"index":23,"speaker_id":"bob","speaker_name":"Bob","text":"单商户两百 QPS。灰度百分之十的话峰值大概一百二，够用，但回滚期间会有重试，得留余量。","start_ts":432000,"stop_ts":452000}
+{"index":24,"speaker_id":"alice","speaker_name":"Alice","text":"那回滚预案里写清楚：先降流量，再回滚版本，别反过来。","start_ts":452000,"stop_ts":468000}
+{"index":25,"speaker_id":"bob","speaker_name":"Bob","text":"明白。我补到预案里。","start_ts":468000,"stop_ts":482000}
+{"index":26,"speaker_id":"agent","speaker_name":"Meeting Agent","text":"提醒一下：本次会议确定了两项监控指标——支付成功率不低于百分之九十九，以及回调延迟 P99 不超过八百毫秒。需要我把这两项写进会议纪要吗？","start_ts":482000,"stop_ts":504000}
+{"index":27,"speaker_id":"alice","speaker_name":"Alice","text":"写进去，另外把回滚预案的负责人标成 Bob。","start_ts":504000,"stop_ts":520000}
+{"index":28,"speaker_id":"agent","speaker_name":"Meeting Agent","text":"已记录。","start_ts":520000,"stop_ts":530000}
+{"index":29,"speaker_id":"alice","speaker_name":"Alice","text":"最后确认行动项：Bob 周三前出预算表和压测报告，Carol 今天下班前给降级提示页并同步移动端结论，我盯灰度。","start_ts":530000,"stop_ts":550000}
+{"index":30,"speaker_id":"bob","speaker_name":"Bob","text":"没问题。","start_ts":550000,"stop_ts":560000}
+{"index":31,"speaker_id":"carol","speaker_name":"Carol","text":"收到。","start_ts":560000,"stop_ts":570000}
+{"index":32,"speaker_id":"alice","speaker_name":"Alice","text":"下次评审定在下周四下午三点，还是这个会议室。散会。","start_ts":570000,"stop_ts":584000}
