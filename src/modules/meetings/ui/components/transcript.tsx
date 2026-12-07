@@ -45,7 +45,7 @@ export const Transcript = ({ meetingId, speakerId = null }: Props) => {
                     {filteredData.map((item) => {
                         return (
                             <div
-                                key={item.start_ts}
+                                key={item.id}
                                 className="flex flex-col gap-y-2 hover:bg-muted p-4 rounded-md border"
                             >
                                 <div className="flex gap-x-2 items-center">

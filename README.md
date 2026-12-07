@@ -40,7 +40,8 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 | `npm run dev` | 启动 Next.js 开发服务器，页面热更新 | 3000 |
 | `npm run dev:webhook` | 用 ngrok 把保留域名 `coerce-bouncy-delirium.ngrok-free.dev` 转发到本机 3000 | — |
 | `npx inngest-cli@latest dev -u http://localhost:3000/api/inngest` | 启动 Inngest 本地队列，负责会后异步任务（总结纪要、落库发言段、会议状态置为 completed） | 8288 |
-| `npm run db:push` | 把 `src/db/schema.ts` 的表结构同步到 `DATABASE_URL` 指向的数据库（改了 schema 就跑一次） | — |
+| `npm run db:generate` | 改完 `src/db/schema.ts` 后生成增量迁移文件（`drizzle/NNNN_*.sql`），不碰数据库 | — |
+| `npm run db:migrate` | 把未执行的迁移应用到 `DATABASE_URL`（带基线认领，可重复执行） | — |
 | `npm run db:studio` | 打开 Drizzle Studio，可视化浏览/编辑数据库表 | 4983 |
 
 ### 各命令详解
@@ -69,8 +70,10 @@ Webhook 收到"转写就绪"后只做一件事：往 Inngest 发一个 `meetings
 所以**不跑它，会议会永远卡在 `processing`、纪要永远不出来**（日志里也不会有任何报错）。
 它以轮询方式连接 `/api/inngest`，因此要在 `npm run dev` 起来之后再启动。
 
-**数据库命令** — 项目用 Drizzle ORM。
-`npm run db:push` 是"把 schema 推到数据库"（本项目开发期用它代替 migration 文件）；
+**数据库命令** — 项目用 Drizzle ORM，**改 schema 走迁移文件，不再用 `db:push`**。
+流程是：改 `src/db/schema.ts` → `npm run db:generate`（生成 `drizzle/NNNN_*.sql`）→ 看一眼生成的 SQL
+→ `npm run db:migrate`。`db:migrate` 带基线认领：库里的表是早期 `db:push` 建的、没有迁移账本，
+它会把 `0000_init` 记为"已应用"而不重复建表，只执行增量，所以对现有库和新库都安全。
 `npm run db:studio` 是可视化面板，排查"这场会议为什么没有参会记录"这类问题很好用。
 两者都直接操作 `DATABASE_URL` 指向的库，**别把生产库的 URL 填进去**。
 
@@ -106,8 +109,10 @@ connected                ← 智能体接入成功（国内走代理大约 5~8 �
 | --- | --- |
 | `npm run check:invite` | 受邀者链路：会议可见性（创建者/受邀者/陌生人）、加入门禁三条规则、容量与额度边界、退出会议、Webhook 载荷字段。直接连真实数据库，跑完清理自己造的数据 |
 | `npm run check:segments` | 转写发言段的合并/去重/发言人聚合逻辑（纯计算，不连库） |
+| `npm run check:segment-store` | 发言段行表的读取降级链（表 → 落库原文 → 旧 JSON 列 → 空）、名字快照、重复写入幂等、唯一键与级联删除。直接连真实数据库，跑完清理自己造的数据 |
 | `npm run rag:baseline` | RAG 阶段 0：审计库里会议的数据完整度，按两种语速估算转写 tokens 与三种问答方案（摘要 / 全量 / 检索）的单次成本 |
 | `npm run rag:fixture` | 重建评测用合成会议夹具 `scripts/rag/fixtures/meeting-review.jsonl`（33 段，10 分钟，3 人 + 智能体） |
+| `npm run rag:backfill` | 把历史会议的发言段补进 `meeting_segments` 行表（原文 → 旧 JSON → CDN 三级来源，幂等；`-- --dry` 只报告） |
 
 改完相关逻辑后跑一下这两个脚本，比手点页面快。
 

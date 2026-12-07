@@ -1,5 +1,4 @@
 import { z } from "zod";
-import JSONL from "jsonl-parse-stringify";
 import { TRPCError } from "@trpc/server";
 import { and, count, desc, eq, getTableColumns, ilike, inArray, sql } from "drizzle-orm";
 
@@ -11,33 +10,23 @@ import { createTRPCRouter, premiumProcedure, protectedProcedure } from "@/trpc/i
 import { DEFAULT_PAGE, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, MIN_PAGE_SIZE } from "@/constants";
 
 import { MAX_CALL_MEMBERS, MAX_MEETING_PARTICIPANTS } from "../constants";
-import { MeetingStatus, StreamTranscriptItem } from "../types";
+import { MeetingStatus } from "../types";
 import { meetingsInsertSchema, meetingsUpdateSchema } from "../schemas";
 import { streamChat } from "@/lib/stream-chat";
 import { isOwnerOf, meetingVisibleTo } from "../lib/meeting-access";
 import {
-    mergeSegments,
-    parseSegments,
+    segmentRowsToMerged,
     summarizeSpeakers,
     type SpeakerInfo,
 } from "../lib/transcript-segments";
 import { countActiveParticipants, evaluateJoinEligibility } from "./quotas";
+import { loadMeetingSegments } from "./segment-store";
 
 /** 从 Stream 响应头拿服务端时间，避开本机时钟偏移导致的 token 被拒。 */
 function getServerNow(dateHeader: string | null) {
     return dateHeader
         ? Math.floor(new Date(dateHeader).getTime() / 1000)
         : Math.floor(Date.now() / 1000);
-}
-
-/** 把 URL 上的转写文件读成发言段；失败一律返回空数组，不让页面炸掉。 */
-async function fetchStreamTranscript(transcriptUrl: string | null) {
-    if (!transcriptUrl) return [];
-
-    return fetch(transcriptUrl)
-        .then((res) => res.text())
-        .then((text) => JSONL.parse<StreamTranscriptItem>(text))
-        .catch(() => []);
 }
 
 /**
@@ -118,78 +107,72 @@ export const meetingsRouter = createTRPCRouter({
                 });
             }
 
-            if (!existingMeeting.transcriptUrl) {
+            // 不再直接读 Stream 的 URL：CDN 上的文件会过期，过期后页面就是空白。
+            // 统一走 segment-store 的降级链（表 → 落库原文 → JSON 列 → URL）。
+            const { segments } = await loadMeetingSegments(existingMeeting);
+
+            if (segments.length === 0) {
                 return [];
             }
 
-            const transcript = await fetch(existingMeeting.transcriptUrl)
-                .then((res) => res.text())
-                .then((text) => JSONL.parse<StreamTranscriptItem>(text))
-                .catch(() => {
-                    return [];
-                });
+            const speakerIds = [...new Set(segments.map((item) => item.speakerId))];
 
-            const speakerIds = [
-                ...new Set(transcript.map((item) => item.speaker_id)),
-            ];
-
-            const userSpeakers = await db
-                .select()
+            const speakerUsers = await db
+                .select({ id: user.id, name: user.name, image: user.image })
                 .from(user)
                 .where(inArray(user.id, speakerIds))
                 .then((users) =>
-                    users.map((user) => ({
-                        ...user,
+                    users.map((item) => ({
+                        ...item,
                         image:
-                            user.image ??
-                            generateAvatarUri({ seed: user.name, variant: "initials" }),
+                            item.image ??
+                            generateAvatarUri({ seed: item.name, variant: "initials" }),
                     }))
                 );
 
-            const agentSpeakers = await db
-                .select()
+            const speakerAgents = await db
+                .select({ id: agents.id, name: agents.name })
                 .from(agents)
                 .where(inArray(agents.id, speakerIds))
-                .then((agents) =>
-                    agents.map((agent) => ({
-                        ...agent,
+                .then((items) =>
+                    items.map((item) => ({
+                        ...item,
                         image: generateAvatarUri({
-                            seed: agent.name,
+                            seed: item.name,
                             variant: "botttsNeutral",
                         }),
                     }))
                 );
 
-            const speakers = [...userSpeakers, ...agentSpeakers];
+            const profiles = new Map<
+                string,
+                { name: string; image: string }
+            >();
+            for (const item of [...speakerUsers, ...speakerAgents]) {
+                profiles.set(item.id, { name: item.name, image: item.image });
+            }
 
-            const transcriptWithSpeakers = transcript.map((item) => {
-                const speaker = speakers.find(
-                    (speaker) => speaker.id === item.speaker_id
-                );
-
-                if (!speaker) {
-                    return {
-                        ...item,
-                        user: {
-                            name: "Unknown",
-                            image: generateAvatarUri({
-                                seed: "Unknown",
-                                variant: "initials",
-                            }),
-                        },
-                    };
-                }
+            return segments.map((segment) => {
+                // 身份优先取实时数据（用户改名后转写里的名字也该跟着变），
+                // 查不到才回落到写入时的快照名，绝不显示 "Unknown"。
+                const profile = profiles.get(segment.speakerId);
+                const name = profile?.name ?? segment.speakerName;
 
                 return {
-                    ...item,
+                    id: String(segment.idx),
+                    idx: segment.idx,
+                    speaker_id: segment.speakerId,
+                    text: segment.text,
+                    start_ts: segment.startMs,
+                    stop_ts: segment.stopMs,
                     user: {
-                        name: speaker.name,
-                        image: speaker.image,
+                        name,
+                        image:
+                            profile?.image ??
+                            generateAvatarUri({ seed: name, variant: "initials" }),
                     },
                 };
-            })
-
-            return transcriptWithSpeakers;
+            });
         }),
     /**
      * 签发进入通话的 Stream token。
@@ -583,6 +566,7 @@ export const meetingsRouter = createTRPCRouter({
                     id: meetings.id,
                     agentId: meetings.agentId,
                     transcriptUrl: meetings.transcriptUrl,
+                    transcriptText: meetings.transcriptText,
                     segments: meetings.segments,
                 })
                 .from(meetings)
@@ -600,17 +584,9 @@ export const meetingsRouter = createTRPCRouter({
                 });
             }
 
-            let segments = parseSegments(existingMeeting.segments);
-
-            if (segments.length === 0 && existingMeeting.transcriptUrl) {
-                const streamTranscript = await fetchStreamTranscript(
-                    existingMeeting.transcriptUrl,
-                );
-                segments = mergeSegments({
-                    stream: streamTranscript,
-                    agentId: existingMeeting.agentId,
-                });
-            }
+            // 与 getTranscript 共用同一条降级链，避免两处判定不一致。
+            const { segments: storedSegments } = await loadMeetingSegments(existingMeeting);
+            const segments = segmentRowsToMerged(storedSegments);
 
             // 身份解析顺序：本会议的智能体 → 用户表 → 该用户的智能体表 → Guest。
             // 智能体单独放前面，避免智能体 id 恰好和某个用户 id 撞车时归错人。
