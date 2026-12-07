@@ -11,7 +11,9 @@
     "check:invite": "tsx --require ./scripts/preload-server-only.cjs scripts/check-invite-flow.ts",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
-    "dev:webhook": "ngrok http --url=coerce-bouncy-delirium.ngrok-free.dev 3000"
+    "dev:webhook": "ngrok http --url=coerce-bouncy-delirium.ngrok-free.dev 3000",
+    "rag:fixture": "tsx scripts/rag/fixtures/build.ts",
+    "rag:baseline": "tsx scripts/rag/baseline.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.4.1",
@@ -82,6 +84,7 @@
     "drizzle-kit": "^0.31.10",
     "eslint": "^9",
     "eslint-config-next": "16.2.6",
+    "js-tiktoken": "^1.0.21",
     "postcss": "^8.5.15",
     "postcss-import": "^16.1.1",
     "tailwindcss": "^4.3.0",

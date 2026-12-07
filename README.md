@@ -106,6 +106,8 @@ connected                ← 智能体接入成功（国内走代理大约 5~8 �
 | --- | --- |
 | `npm run check:invite` | 受邀者链路：会议可见性（创建者/受邀者/陌生人）、加入门禁三条规则、容量与额度边界、退出会议、Webhook 载荷字段。直接连真实数据库，跑完清理自己造的数据 |
 | `npm run check:segments` | 转写发言段的合并/去重/发言人聚合逻辑（纯计算，不连库） |
+| `npm run rag:baseline` | RAG 阶段 0：审计库里会议的数据完整度，按两种语速估算转写 tokens 与三种问答方案（摘要 / 全量 / 检索）的单次成本 |
+| `npm run rag:fixture` | 重建评测用合成会议夹具 `scripts/rag/fixtures/meeting-review.jsonl`（33 段，10 分钟，3 人 + 智能体） |
 
 改完相关逻辑后跑一下这两个脚本，比手点页面快。
 
