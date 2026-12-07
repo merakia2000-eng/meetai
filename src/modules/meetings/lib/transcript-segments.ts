@@ -248,3 +248,73 @@ export function parseSegments(value: string | null | undefined): MergedSegment[]
 export function serializeSegments(segments: MergedSegment[]) {
     return JSON.stringify(segments);
 }
+
+/**
+ * 发言段落库前的行结构。
+ *
+ * 与 `meeting_segments` 表的列一一对应；放在这里而不是散在 Inngest 步骤里，
+ * 是为了让「怎么切段」这件事只有一个实现，回填脚本与写入路径共用。
+ */
+export type SegmentRow = {
+    idx: number;
+    speakerId: string;
+    speakerName: string;
+    startMs: number;
+    stopMs: number;
+    text: string;
+    charCount: number;
+};
+
+/** 从带发言人的转写里提取 speaker_id → 名字，供落库时做快照。 */
+export function buildSpeakerNameMap(
+    items: Array<{ speaker_id: string; user?: { name?: string | null } | null }>,
+): Record<string, string> {
+    const map: Record<string, string> = {};
+    for (const item of items) {
+        if (!item?.speaker_id) continue;
+        const name = item.user?.name?.trim();
+        if (name && !map[item.speaker_id]) {
+            map[item.speaker_id] = name;
+        }
+    }
+    return map;
+}
+
+/**
+ * 把合并后的发言段转成待插入的行。
+ *
+ * `idx` 就是数组下标 —— 前端引用 chip 与检索结果都用它定位，
+ * 因此必须和 `(meeting_id, idx)` 唯一键一样稳定：只要合并逻辑不变，重跑结果一致。
+ */
+export function toSegmentRows(
+    segments: MergedSegment[],
+    names: Record<string, string> = {},
+): SegmentRow[] {
+    return segments.map((segment, idx) => ({
+        idx,
+        speakerId: segment.speaker_id,
+        speakerName: names[segment.speaker_id]?.trim() || "Guest",
+        startMs: Math.max(0, Math.round(segment.start_ts)),
+        stopMs: Math.max(0, Math.round(segment.stop_ts)),
+        text: segment.text,
+        charCount: Array.from(segment.text).length,
+    }));
+}
+
+/** 读回来时还原成合并段结构，让 summarizeSpeakers / 检索逻辑无需区分来源。 */
+export function segmentRowsToMerged(
+    rows: Array<{
+        speakerId: string;
+        text: string;
+        startMs: number;
+        stopMs: number;
+    }>,
+): MergedSegment[] {
+    return rows.map((row) => ({
+        speaker_id: row.speakerId,
+        text: row.text,
+        start_ts: row.startMs,
+        stop_ts: row.stopMs,
+        source: "stream" as const,
+    }));
+}

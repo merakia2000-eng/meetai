@@ -13,7 +13,11 @@
     "db:studio": "drizzle-kit studio",
     "dev:webhook": "ngrok http --url=coerce-bouncy-delirium.ngrok-free.dev 3000",
     "rag:fixture": "tsx scripts/rag/fixtures/build.ts",
-    "rag:baseline": "tsx scripts/rag/baseline.ts"
+    "rag:baseline": "tsx scripts/rag/baseline.ts",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx scripts/db/migrate.ts",
+    "rag:backfill": "tsx scripts/rag/backfill-segments.ts",
+    "check:segment-store": "tsx scripts/check-segment-store.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.4.1",

@@ -1,4 +1,4 @@
-import { pgTable, text, timestamp, boolean, index, uniqueIndex, pgEnum } from "drizzle-orm/pg-core";
+import { pgTable, text, timestamp, boolean, index, integer, uniqueIndex, pgEnum } from "drizzle-orm/pg-core";
 import { nanoid } from "nanoid";
 
 export const user = pgTable("user", {
@@ -103,6 +103,15 @@ export const meetings = pgTable("meetings", {
     startedAt: timestamp("started_at"),
     endedAt: timestamp("ended_at"),
     transcriptUrl: text("transcript_url"),
+    /**
+     * 转写原文（Stream 的 JSONL 全量文本）。
+     *
+     * 必须自己落库：Stream CDN 上的转写文件会过期（实测取回 `NoSuchKey`），
+     * 只存 `transcriptUrl` 等于把唯一的会议原始内容寄托在别人的存储策略上。
+     * 一场 1 小时会议约 40KB，存库成本可忽略。
+     */
+    transcriptText: text("transcript_text"),
+    transcriptFetchedAt: timestamp("transcript_fetched_at"),
     recordingUrl: text("recording_url"),
     summary: text("summary"),
     // JSON string of MergedSegment[] — see src/modules/meetings/lib/transcript-segments.ts
@@ -135,6 +144,45 @@ export const meetingParticipants = pgTable("meeting_participants", {
         uniqueIndex("meeting_participants_meeting_user_idx").on(
             table.meetingId,
             table.userId,
+        ),
+    ],
+)
+
+/**
+ * 逐条发言段（检索与引用的最小单位）。
+ *
+ * `meetings.segments` 是一坨 JSON，只够渲染发言表；要做检索就必须把它拆成行，
+ * 才能建索引、做向量化、按时间窗过滤。两边的关系是「表是权威、JSON 列保留兼容」。
+ *
+ * `(meeting_id, idx)` 唯一：向量化/回填任务可重复执行而不会写重复数据。
+ * `speaker_name` 是写入时的快照 —— 用户后来改名，历史转写里的归属也不该跟着变。
+ */
+export const meetingSegments = pgTable("meeting_segments", {
+    id: text("id")
+        .primaryKey()
+        .$defaultFn(() => nanoid()),
+    meetingId: text("meeting_id")
+        .notNull()
+        .references(() => meetings.id, { onDelete: "cascade" }),
+    /** 在合并后发言序列里的序号，从 0 开始，前端引用 chip 用它定位 */
+    idx: integer("idx").notNull(),
+    speakerId: text("speaker_id").notNull(),
+    speakerName: text("speaker_name").notNull(),
+    /** 相对会议开始的毫秒偏移 */
+    startMs: integer("start_ms").notNull(),
+    stopMs: integer("stop_ms").notNull(),
+    text: text("text").notNull(),
+    charCount: integer("char_count").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+},
+    (table) => [
+        uniqueIndex("meeting_segments_meeting_idx_unique").on(
+            table.meetingId,
+            table.idx,
+        ),
+        index("meeting_segments_meeting_start_idx").on(
+            table.meetingId,
+            table.startMs,
         ),
     ],
 )

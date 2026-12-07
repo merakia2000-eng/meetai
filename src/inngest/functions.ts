@@ -3,13 +3,15 @@ import JSONL from "jsonl-parse-stringify";
 import OpenAI from "openai";
 
 import { db } from "@/db";
-import { agents, meetings, user } from "@/db/schema";
+import { agents, meetings, meetingSegments, user } from "@/db/schema";
 import { inngest } from "@/inngest/client";
 import { realtimeDebug } from "@/lib/realtime-debug-log";
 
 import {
+    buildSpeakerNameMap,
     mergeSegments,
     serializeSegments,
+    toSegmentRows,
 } from "@/modules/meetings/lib/transcript-segments";
 import { StreamTranscriptItem } from "@/modules/meetings/types";
 
@@ -101,6 +103,27 @@ export const meetingsProcessing = inngest.createFunction(
             }),
         );
 
+        // 原文立刻落库，不等后续步骤。
+        // Stream CDN 上的转写文件会过期（实测取回 NoSuchKey），而纪要、发言段、
+        // 检索索引全都要从这份原文派生 —— 只有把它握在自己库里，
+        // 后面的步骤失败（模型超时、额度不足）时才有重跑的依据。
+        await step.run("save-transcript-text", () =>
+            runStep(meetingId, "save-transcript-text", async () => {
+                await db
+                    .update(meetings)
+                    .set({
+                        transcriptText: response,
+                        transcriptFetchedAt: new Date(),
+                    })
+                    .where(eq(meetings.id, meetingId));
+
+                realtimeDebug("info", "transcript-text-persisted", {
+                    meetingId,
+                    bytes: response.length,
+                });
+            }),
+        );
+
         const transcript = await step.run("parse-transcript", () =>
             runStep(meetingId, "parse-transcript", async () =>
                 JSONL.parse<StreamTranscriptItem>(response),
@@ -189,6 +212,9 @@ export const meetingsProcessing = inngest.createFunction(
 
         // 结构化发言段落库：发言表（谁说了多久、说了几句）与逐段发言人归属
         // 都读这一列，避免每次打开纪要页都重新下载并解析一遍转写文件。
+        //
+        // 同时把每条发言拆成 `meeting_segments` 的行 —— 检索、引用、
+        // 按时间窗过滤都需要行级数据，JSON 列只保留给老代码兜底。
         await step.run("persist-segments", () =>
             runStep(meetingId, "persist-segments", async () => {
                 const [meeting] = await db
@@ -206,9 +232,27 @@ export const meetingsProcessing = inngest.createFunction(
                     .set({ segments: serializeSegments(segments) })
                     .where(eq(meetings.id, meetingId));
 
+                const rows = toSegmentRows(
+                    segments,
+                    buildSpeakerNameMap(transcriptWithSpeakers),
+                );
+
+                // 幂等：先删后插。Inngest 重试会重复进入这一步，
+                // `(meeting_id, idx)` 唯一键保证并发下也不会写重。
+                await db
+                    .delete(meetingSegments)
+                    .where(eq(meetingSegments.meetingId, meetingId));
+
+                if (rows.length > 0) {
+                    await db.insert(meetingSegments).values(
+                        rows.map((row) => ({ ...row, meetingId })),
+                    );
+                }
+
                 realtimeDebug("info", "segments-persisted", {
                     meetingId,
                     segmentCount: segments.length,
+                    rowCount: rows.length,
                     speakerCount: new Set(segments.map((item) => item.speaker_id)).size,
                 });
             }),
