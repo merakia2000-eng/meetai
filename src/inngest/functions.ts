@@ -13,6 +13,7 @@ import {
     serializeSegments,
     toSegmentRows,
 } from "@/modules/meetings/lib/transcript-segments";
+import { indexMeetingChunks } from "@/modules/meetings/server/chunk-indexer";
 import { StreamTranscriptItem } from "@/modules/meetings/types";
 
 const openaiApiKey = (process.env.OPENAI_API_KEY ?? "").trim();
@@ -254,6 +255,23 @@ export const meetingsProcessing = inngest.createFunction(
                     segmentCount: segments.length,
                     rowCount: rows.length,
                     speakerCount: new Set(segments.map((item) => item.speaker_id)).size,
+                });
+            }),
+        );
+
+        // 检索索引：把发言段切成块并向量化。
+        // 放在最后一步 —— 纪要、发言段都已落库，即使 embedding 失败（额度、
+        // 限流、模型权限），会议本身仍然是完整可用的，索引可以由
+        // `npm run rag:index` 单独补跑。
+        await step.run("index-chunks", () =>
+            runStep(meetingId, "index-chunks", async () => {
+                const result = await indexMeetingChunks(meetingId);
+
+                realtimeDebug("info", "chunks-indexed", {
+                    meetingId,
+                    chunkCount: result.chunkCount,
+                    embedded: result.embedded,
+                    totalTokens: result.totalTokens,
                 });
             }),
         );

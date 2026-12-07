@@ -1,5 +1,7 @@
-import { pgTable, text, timestamp, boolean, index, integer, uniqueIndex, pgEnum } from "drizzle-orm/pg-core";
+import { pgTable, text, timestamp, boolean, index, integer, uniqueIndex, pgEnum, vector } from "drizzle-orm/pg-core";
 import { nanoid } from "nanoid";
+
+import { EMBEDDING_DIMENSIONS } from "@/lib/embedding-config";
 
 export const user = pgTable("user", {
     id: text("id").primaryKey(),
@@ -183,6 +185,50 @@ export const meetingSegments = pgTable("meeting_segments", {
         index("meeting_segments_meeting_start_idx").on(
             table.meetingId,
             table.startMs,
+        ),
+    ],
+)
+
+/**
+ * 检索单元（块）。
+ *
+ * 一条发言太碎、整场会议太大，切块是两者的中间层：块内是若干条连续发言，
+ * `start_idx / end_idx` 指回 `meeting_segments`，引用才能落到"哪句话"。
+ *
+ * `embedding` 允许为空：向量化失败或尚未跑完时，块结构仍然先落库，
+ * 之后可以只补向量而不必重新切块。
+ */
+export const meetingChunks = pgTable("meeting_chunks", {
+    id: text("id")
+        .primaryKey()
+        .$defaultFn(() => nanoid()),
+    meetingId: text("meeting_id")
+        .notNull()
+        .references(() => meetings.id, { onDelete: "cascade" }),
+    chunkIdx: integer("chunk_idx").notNull(),
+    startIdx: integer("start_idx").notNull(),
+    endIdx: integer("end_idx").notNull(),
+    speakerIds: text("speaker_ids").array().notNull(),
+    startMs: integer("start_ms").notNull(),
+    stopMs: integer("stop_ms").notNull(),
+    /** 带 `[mm:ss] 名字:` 前缀的渲染文本，直接用于 embedding 与喂给模型 */
+    text: text("text").notNull(),
+    tokenEstimate: integer("token_estimate").notNull(),
+    charCount: integer("char_count").notNull(),
+    embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }),
+    embeddingModel: text("embedding_model"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+},
+    (table) => [
+        uniqueIndex("meeting_chunks_meeting_idx_unique").on(
+            table.meetingId,
+            table.chunkIdx,
+        ),
+        // HNSW + 余弦距离：块数在十万级以内查询都在毫秒级，
+        // 且不需要像 IVFFlat 那样先有数据再建索引。
+        index("meeting_chunks_embedding_hnsw").using(
+            "hnsw",
+            table.embedding.op("vector_cosine_ops"),
         ),
     ],
 )

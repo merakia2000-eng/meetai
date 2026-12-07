@@ -17,7 +17,9 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/db/migrate.ts",
     "rag:backfill": "tsx scripts/rag/backfill-segments.ts",
-    "check:segment-store": "tsx scripts/check-segment-store.ts"
+    "check:segment-store": "tsx scripts/check-segment-store.ts",
+    "rag:index": "tsx scripts/rag/index-chunks.ts",
+    "check:rag-index": "tsx scripts/check-rag-index.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.4.1",
