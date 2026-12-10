@@ -15,6 +15,13 @@
       "when": 1796631289522,
       "tag": "0001_meeting_segments",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796631917988,
+      "tag": "0002_meeting_chunks",
+      "breakpoints": true
     }
   ]
 }

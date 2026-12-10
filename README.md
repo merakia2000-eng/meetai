@@ -110,9 +110,11 @@ connected                ← 智能体接入成功（国内走代理大约 5~8 �
 | `npm run check:invite` | 受邀者链路：会议可见性（创建者/受邀者/陌生人）、加入门禁三条规则、容量与额度边界、退出会议、Webhook 载荷字段。直接连真实数据库，跑完清理自己造的数据 |
 | `npm run check:segments` | 转写发言段的合并/去重/发言人聚合逻辑（纯计算，不连库） |
 | `npm run check:segment-store` | 发言段行表的读取降级链（表 → 落库原文 → 旧 JSON 列 → 空）、名字快照、重复写入幂等、唯一键与级联删除。直接连真实数据库，跑完清理自己造的数据 |
+| `npm run check:rag-index` | 切块 + 向量化链路：段覆盖完整性、块大小上限、1536 维非零向量、语义检索召回、重建幂等、级联删除。会消耗约 1 千 tokens 的 embedding 额度 |
 | `npm run rag:baseline` | RAG 阶段 0：审计库里会议的数据完整度，按两种语速估算转写 tokens 与三种问答方案（摘要 / 全量 / 检索）的单次成本 |
 | `npm run rag:fixture` | 重建评测用合成会议夹具 `scripts/rag/fixtures/meeting-review.jsonl`（33 段，10 分钟，3 人 + 智能体） |
 | `npm run rag:backfill` | 把历史会议的发言段补进 `meeting_segments` 行表（原文 → 旧 JSON → CDN 三级来源，幂等；`-- --dry` 只报告） |
+| `npm run rag:index` | 切块并向量化写入 `meeting_chunks`（`-- --force` 全部重建，换 embedding 模型后必须用；`-- --dry` 只报告不调接口） |
 
 改完相关逻辑后跑一下这两个脚本，比手点页面快。
 
