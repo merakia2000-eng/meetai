@@ -23,6 +23,7 @@ import {
   getParticipantUserId as readParticipantUserId,
   isHostParticipant,
 } from "@/modules/meetings/lib/stream-webhook-payload";
+import { retrieveMeetingContext } from "@/modules/meetings/server/retrieval";
 
 // trim() 防止 .env / Vercel 环境变量里的尾部换行符(\r\n)导致 key 无效
 const openaiApiKey = (process.env.OPENAI_API_KEY ?? "").trim();
@@ -974,24 +975,63 @@ export async function POST(req: NextRequest) {
         }
 
         if (userId !== existingAgent.id) {
+            // 先取上下文，再拼 prompt。检索失败（embedding 报错、网络抖动）不该让
+            // 整个问答挂掉：降级成"只依据纪要回答"，与这一版之前的行为一致。
+            const retrieval = await retrieveMeetingContext({
+                meetingId: existingMeeting.id,
+                query: text,
+            }).catch((error) => {
+                realtimeDebug("error", "chat-retrieval-failed", {
+                    meetingId: existingMeeting.id,
+                    message: error instanceof Error ? error.message : String(error),
+                });
+                return null;
+            });
+
+            realtimeDebug("info", "chat-retrieval", {
+                meetingId: existingMeeting.id,
+                strategy: retrieval?.strategy ?? "failed",
+                chunks: retrieval?.chunks.length ?? 0,
+                contextTokens: retrieval?.tokenEstimate ?? 0,
+                topScore: retrieval?.stats.topScore ?? 0,
+                lowConfidence: retrieval?.stats.lowConfidence ?? false,
+            });
+
+            const hasTranscript = Boolean(retrieval?.contextText);
+
             const instructions = `
       You are an AI assistant helping the user revisit a recently completed meeting.
-      Below is a summary of the meeting, generated from the transcript:
+
+      ## Meeting summary
+      Generated from the transcript; use it to understand the meeting as a whole and to
+      answer questions about what was discussed, decided, or assigned.
 
       ${existingMeeting.summary}
 
-      The following are your original instructions from the live meeting assistant. Please continue to follow these behavioral guidelines as you assist the user:
+      ## Transcript excerpts
+      ${
+          hasTranscript
+              ? `The following is ${retrieval!.strategy === "full" ? "the complete transcript" : "the parts of the transcript most relevant to the current question"}, with timestamps and speaker names:
+
+      ${retrieval!.contextText}`
+              : `No transcript is available for this meeting (it may have expired). Answer from the summary alone, and tell the user when a detail is not covered by the summary.`
+      }
+
+      ## Your original instructions from the live meeting assistant
+      Keep following these behavioral guidelines:
 
       ${existingAgent.instructions}
 
-      The user may ask questions about the meeting, request clarifications, or ask for follow-up actions.
-      Always base your responses on the meeting summary above.
-
-      You also have access to the recent conversation history between you and the user. Use the context of previous messages to provide relevant, coherent, and helpful responses. If the user's question refers to something discussed earlier, make sure to take that into account and maintain continuity in the conversation.
-
-      If the summary does not contain enough information to answer a question, politely let the user know.
-
-      Be concise, helpful, and focus on providing accurate information from the meeting and the ongoing conversation.
+      ## How to answer
+      - Base every factual claim on the summary or the transcript above. Never invent details,
+        numbers, names, or decisions.
+      - When a claim comes from the transcript, cite it inline as \`[mm:ss · Speaker]\`,
+        using the timestamp and name shown on that line.
+      - If the transcripts do not contain the answer, say so plainly instead of guessing.
+      - Prefer the transcript over the summary when they disagree: the summary is compressed
+        and may have dropped a qualification.
+      - The user may ask follow-up questions; keep continuity with the recent conversation.
+      - Be concise. Answer in the user's language.
       `;
 
             const channel = streamChat.channel("messaging", channelId);
@@ -1011,7 +1051,10 @@ export async function POST(req: NextRequest) {
                     ...previousMessages,
                     { role: "user", content: text },
                 ],
-                model: "gpt-4o",
+                // 主答用 mini：一场 1 小时会议全量注入约 13k tokens，mini 一问约 ¥0.01，
+                // 4o 是它的 17 倍。质量差距在"读给定材料并复述要点"这类任务上不明显，
+                // 阶段 6 的评测会用数据复核这个选择。
+                model: "gpt-4o-mini",
             });
 
             const GPTResponseText = GPTResponse.choices[0].message.content;

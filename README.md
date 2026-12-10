@@ -115,6 +115,7 @@ connected                ← 智能体接入成功（国内走代理大约 5~8 �
 | `npm run rag:fixture` | 重建评测用合成会议夹具 `scripts/rag/fixtures/meeting-review.jsonl`（33 段，10 分钟，3 人 + 智能体） |
 | `npm run rag:backfill` | 把历史会议的发言段补进 `meeting_segments` 行表（原文 → 旧 JSON → CDN 三级来源，幂等；`-- --dry` 只报告） |
 | `npm run rag:index` | 切块并向量化写入 `meeting_chunks`（`-- --force` 全部重建，换 embedding 模型后必须用；`-- --dry` 只报告不调接口） |
+| `npm run rag:eval` | 用 `docs/rag/eval-set.jsonl` 的 20 道题量检索质量：正确答案所在块的排名（hybrid vs 纯向量）；会调 embedding 接口 |
 
 改完相关逻辑后跑一下这两个脚本，比手点页面快。
 
