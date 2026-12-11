@@ -58,12 +58,28 @@ export const VECTOR_TOP_K = 20;
 /** 关键词分支取多少条。 */
 export const KEYWORD_TOP_K = 10;
 
-/** 硬词（英文名 / 型号 / 数字）命中时给的关键词分数。高于余弦的常见取值。 */
-const HARD_TOKEN_SCORE = 0.85;
+/**
+ * 硬词命中时给的关键词分。只作为「命中 / 没命中」的标志，
+ * 不再直接参与加权 —— 见下面 KEYWORD_BONUS 的说明。
+ */
+const HARD_TOKEN_SCORE = 1;
 
-/** 融合权重：语义为主，字面兜底。 */
-const VECTOR_WEIGHT = 0.7;
-const KEYWORD_WEIGHT = 0.3;
+/**
+ * 关键词命中的加分上限。
+ *
+ * 这里原来写的是「0.7×余弦 + 0.3×硬词分」的加权求和，被评测数据否掉了：
+ * 硬词命中固定给 0.85，融合后贡献 0.3×0.85 = 0.255，而实测余弦只在
+ * 0.24~0.45 这个窄区间（同一场会议的块彼此都很像，区分度本来就低）。
+ * 结果是一场会上问「为什么最后选 10% 而不是 5%」，某个碰巧出现「10」
+ * 的排期块（cos 0.244）靠 0.4259 的总分压过真正的答案块（cos 0.338），
+ * 把答案挤到第 2 名 —— 混合检索因此在 @1 上输给了纯向量。
+ *
+ * 根因是两个分支的分数尺度不可比：余弦的可用区间只有 0.2 宽，硬词却是 0~1。
+ * 改成「向量分 + 小额 bonus」后，关键词只负责在同分附近做 tie-break，
+ * 不足以推翻 0.06 以上的余弦差距 —— 这正是它该有的分量：
+ * 字面命中说明「这块提到了这个东西」，但不说明「这块回答了这个问题」。
+ */
+const KEYWORD_BONUS = 0.06;
 
 /** 邻居块继承父块的分数比例（略低于父块，保证排序上仍在附近）。 */
 const NEIGHBOR_SCORE_FACTOR = 0.85;
@@ -74,11 +90,22 @@ const EXPAND_SEED_COUNT = 5;
 /**
  * 最高分低于此值视为「没检索到什么」，触发全量兜底。
  *
- * 0.20 对应「余弦相似度 ~0.29 且关键词没命中」。text-embedding-3-small 上
- * 同话题中文段落的余弦通常在 0.30~0.50，无关内容在 0.05~0.15，
- * 所以 0.20 只在明显没有相关内容时触发。等阶段 6 有了真实数据再校准。
+ * 0.28 对应「余弦相似度 ~0.28 且关键词没命中」——因为融合分现在就是
+ * 「余弦 + 0~0.06」，不再打 0.7 折。旧版阈值 0.20 在乘以 0.7 后
+ * 等价于余弦 0.286，这里保持同一含义，避免改融合模型时行为漂移。
+ *
+ * text-embedding-3-small 上同话题中文段落的余弦通常在 0.30~0.50，
+ * 无关内容在 0.05~0.15，所以只有明显没有相关内容时才会触发。
+ * 等阶段 6 有真实长会数据再校准。
+ *
+ * 实测提醒（别指望这个阈值判断「会议里有没有答案」）：
+ * 评测集里 3 道「会议里根本没有」的负样本，top1 分数是 0.34 / 0.36 / 0.47，
+ * 全部高于阈值。原因很直接 —— 一场 5 块的短会上，每块都包含会议的大半内容，
+ * 任何问题都能找到一个余弦不低的块。「这块语义相关」和「这场会回答了这个
+ * 问题」是两件事，后者只能由模型看着转写判断。所以拒答逻辑放在 prompt 里
+ * （「转写没提到就直说」），这里的阈值只用来触发全量兜底，不做拒答依据。
  */
-const LOW_CONFIDENCE_SCORE = 0.2;
+export const LOW_CONFIDENCE_SCORE = 0.28;
 
 /* ------------------------------------------------------------------ *
  * 类型
@@ -272,12 +299,15 @@ type BranchHit = Omit<RetrievedChunk, "via" | "score" | "vectorScore" | "keyword
 type Candidate = Omit<RetrievedChunk, "via">;
 
 /**
- * 三个分支合并成一张表，按块序号去重，分数加权求和。
+ * 两个分支合并成一张表，按块序号去重：向量分定序，关键词命中做小额加分。
  *
  * 不用 RRF 的原因：块数只有几十，RRF 的 1/(60+rank) 会把「明显更相关」
- * 和「勉强沾边」压成几乎一样的分数，反而失去了排序分辨力。
- * 余弦相似度与硬词命中分都在 0~1，加权求和的结果可以直接解释：
- * 「0.42 分」意味着语义中上 + 关键词没有命中。
+ * 和「勉强沾边」压成几乎一样的分数，反而失去排序分辨力。
+ *
+ * 也不用「0.7/0.3 加权」：两个分支的分数尺度差一个数量级
+ * （余弦 0.24~0.45，硬词 0/1），加权等价于让关键词主导排序。
+ * 现在的形式可以直读：「0.42 分」= 语义余弦 0.42，且没命中硬词；
+ * 「0.48 分」= 余弦 0.42 + 命中了 P99 这类标识符。
  */
 function mergeCandidates(vectorHits: BranchHit[], keywordHits: BranchHit[]) {
     const table = new Map<number, Candidate>();
@@ -296,7 +326,7 @@ function mergeCandidates(vectorHits: BranchHit[], keywordHits: BranchHit[]) {
             tokenEstimate: hit.tokenEstimate,
             vectorScore,
             keywordScore: 0,
-            score: vectorScore * VECTOR_WEIGHT,
+            score: vectorScore,
         });
     }
 
@@ -307,9 +337,10 @@ function mergeCandidates(vectorHits: BranchHit[], keywordHits: BranchHit[]) {
         if (existing) {
             existing.keywordScore = Math.max(existing.keywordScore, keywordScore);
             existing.score =
-                existing.vectorScore * VECTOR_WEIGHT +
-                existing.keywordScore * KEYWORD_WEIGHT;
+                existing.vectorScore + (existing.keywordScore > 0 ? KEYWORD_BONUS : 0);
         } else {
+            // 只在关键词分支出现、向量 top-k 都没捞到的块：语义上与问题无关，
+            // 只给 bonus 本身的分值，让它排在所有向量候选之后，作为兜底保留。
             table.set(hit.chunkIdx, {
                 chunkIdx: hit.chunkIdx,
                 startIdx: hit.startIdx,
@@ -321,7 +352,7 @@ function mergeCandidates(vectorHits: BranchHit[], keywordHits: BranchHit[]) {
                 tokenEstimate: hit.tokenEstimate,
                 vectorScore: 0,
                 keywordScore,
-                score: keywordScore * KEYWORD_WEIGHT,
+                score: KEYWORD_BONUS,
             });
         }
     }

@@ -32,6 +32,7 @@ import {
     user,
 } from "../../src/db/schema.ts";
 import {
+    LOW_CONFIDENCE_SCORE,
     retrieveMeetingContext,
     searchChunksHybrid,
 } from "../../src/modules/meetings/server/retrieval.ts";
@@ -195,6 +196,12 @@ async function main() {
         vector3: 0,
         keywordHelp: 0,
         missed: [] as string[],
+        /** 正向题（标注了答案位置）的题数 —— @k 的分母 */
+        positive: 0,
+        /** 负样本：会议里根本没有答案，正确行为是「检索不到」 */
+        negatives: 0,
+        /** 负样本里 top1 分数低于置信阈值的（可以据此拒答） */
+        negativeRejected: 0,
     };
 
     for (const item of items) {
@@ -202,8 +209,30 @@ async function main() {
             meetingId,
             query: item.question,
         });
-        const vectorRank = await vectorOnlyRank(item.question, item.expect.must_cite, 5);
 
+        // 负样本：`must_cite` 为空表示「这题会议里没有答案」。
+        // 用 @1/@3 去评价它是错的 —— 它压根没有正确答案块可以命中，
+        // 正确的判据是「top1 分数够不够低」，也就是模型能不能据此拒答。
+        if (item.expect.must_cite.length === 0) {
+            agg.negatives += 1;
+            const top1 = hybrid[0]?.score ?? 0;
+            const rejected = top1 < LOW_CONFIDENCE_SCORE;
+            if (rejected) agg.negativeRejected += 1;
+            rows.push({
+                题号: item.id,
+                类型: item.type,
+                问题: item.question.length > 22 ? `${item.question.slice(0, 22)}…` : item.question,
+                "hybrid@1": "—",
+                "hybrid@3": "—",
+                "vector@1": "—",
+                "vector@3": "—",
+                关键词贡献: rejected ? `top1 ${top1.toFixed(2)} ✓可拒答` : `top1 ${top1.toFixed(2)} 偏高`,
+            });
+            continue;
+        }
+
+        agg.positive += 1;
+        const vectorRank = await vectorOnlyRank(item.question, item.expect.must_cite, 5);
         const hybridRank = firstHitRank(hybrid, item.expect.must_cite);
         if (hybridRank === 1) agg.hybrid1 += 1;
         if (hybridRank > 0 && hybridRank <= 3) agg.hybrid3 += 1;
@@ -233,16 +262,19 @@ async function main() {
 
     console.table(rows);
 
-    const total = items.length;
-    const pct = (n: number) => `${((n / total) * 100).toFixed(0)}%`;
+    const pct = (n: number, d: number) => (d === 0 ? "—" : `${((n / d) * 100).toFixed(0)}%`);
+    const p = agg.positive;
     console.log(
-        `\n共 ${total} 题：\n` +
-            `  hybrid@1 ${agg.hybrid1}/${total} (${pct(agg.hybrid1)})  ` +
-            `hybrid@3 ${agg.hybrid3}/${total} (${pct(agg.hybrid3)})\n` +
-            `  vector@1 ${agg.vector1}/${total} (${pct(agg.vector1)})  ` +
-            `vector@3 ${agg.vector3}/${total} (${pct(agg.vector3)})\n` +
+        `\n正向题 ${p} 题（有标注答案位置，@k 的分母）：\n` +
+            `  hybrid@1 ${agg.hybrid1}/${p} (${pct(agg.hybrid1, p)})  ` +
+            `hybrid@3 ${agg.hybrid3}/${p} (${pct(agg.hybrid3, p)})\n` +
+            `  vector@1 ${agg.vector1}/${p} (${pct(agg.vector1, p)})  ` +
+            `vector@3 ${agg.vector3}/${p} (${pct(agg.vector3, p)})\n` +
             `  关键词分支参与命中：${agg.keywordHelp} 题\n` +
-            `  未命中：${agg.missed.length === 0 ? "无" : agg.missed.join(", ")}`,
+            `  hybrid 未进前 3：${agg.missed.length === 0 ? "无" : agg.missed.join(", ")}\n\n` +
+            `负样本 ${agg.negatives} 题（会议里没有答案，正确行为是检索不到）：\n` +
+            `  top1 低于 ${LOW_CONFIDENCE_SCORE} 可拒答：` +
+            `${agg.negativeRejected}/${agg.negatives}`,
     );
 
     if (sanity.strategy !== "full") {
